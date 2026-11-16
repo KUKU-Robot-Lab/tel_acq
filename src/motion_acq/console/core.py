@@ -188,7 +188,9 @@ class Console:
             # 10.12: [혼자 녹화] built the recorder before it started the neck and hands -> --no-sidecars
             streams = units.record_streams(st, set(self.sup.running()) | set(also_running))
             out = ROOT / "outputs" / f"{st.name}_{time.strftime('%Y%m%d_%H%M%S')}"
-            cameras = st.cameras if self.sup.is_running("quest_view") else ()
+            # bumsu 11.16: the head camera only through quest-view; wrist D405s (opencv) on their own, real mode only
+            cameras = tuple(c for c in st.cameras if (self.sup.is_running("quest_view")
+                            if st.camera_type(c) == "quest-view" else mode == "real"))
             return units.record(st, mode, str(s["arm_side"]), float(s["scale"]), streams=streams,
                                 task=str(s["task"]), episodes=int(s["episodes"]), output_dir=out, cameras=cameras)
         if key.startswith("hand_"):

@@ -95,6 +95,10 @@ class Station:
         """Cameras the recorder captures (arm4090: head, frames from quest-view)."""
         return tuple(str(name) for name in (self.rig.get("cameras") or {}))
 
+    def camera_type(self, name: str) -> str:
+        """Type of one rig camera (opencv when not given, as the recorder reads it)."""
+        return str(((self.rig.get("cameras") or {}).get(name) or {}).get("type", "opencv"))
+
     @property
     def hand_driver(self) -> Path | None:
         """The RH56F1 EtherCAT driver script (s2r's rh56f1_driver.py), if the rig names one."""

@@ -528,7 +528,8 @@ def test_record_takes_the_head_camera_from_quest_view(tmp_path):
                           output_dir=tmp_path, cameras=("head",))
     argv = list(launch.argv)
     assert "--skip-cameras" not in argv and argv[argv.index("--cameras") + 1] == "head"
-    assert ARM4090.cameras == ("head",) and ARM5080.cameras == ()
+    assert ARM4090.cameras == ("head", "right_wrist", "left_wrist") and ARM5080.cameras == ()
+    assert ARM4090.camera_type("head") == "quest-view" and ARM4090.camera_type("right_wrist") == "opencv"
 
 
 def test_quest_source_follows_the_mode(console, monkeypatch):
@@ -1006,3 +1007,15 @@ def test_solo_length_is_a_setting():
     from motion_acq.console import core
 
     assert core.DEFAULT_SETTINGS["solo_s"] == 60
+
+
+def test_record_takes_the_wrist_cameras_without_quest_view(tmp_path, monkeypatch):
+    """bumsu 11.16: wrist D405s record in real mode even when quest-view is off; fake mode opens no camera."""
+    for mode, quest_view, expected in (("real", False, "right_wrist,left_wrist"),
+                                       ("real", True, "head,right_wrist,left_wrist"),
+                                       ("fake", True, "head"), ("fake", False, None)):
+        console = Console(ARM4090, mode, log_root=tmp_path / f"{mode}{quest_view}", probes=False, listen=False)
+        monkeypatch.setattr(console.sup, "is_running", lambda key, qv=quest_view: qv and key == "quest_view")
+        argv = console.build("record").argv
+        got = argv[argv.index("--cameras") + 1] if "--cameras" in argv else None
+        assert got == expected, (mode, quest_view, got)
