@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import numpy as np
 import pytest
 from head_helpers import make_config, pose_from_yaw_pitch
@@ -117,6 +119,19 @@ def test_negative_sign_and_scale():
     step = rt.step(pose_from_yaw_pitch(10, 0), True, 0.02)
     assert step.command_pan_deg == pytest.approx(-5.0, abs=1e-4)
 
+
+
+def test_mirror_flips_pan_only():
+    """11.03 user: operator facing the robot. Turning to their left (+yaw) turns the head to the
+    robot's right (-pan), like a mirror; tilt is the same either way."""
+    plain, mirror = HeadRetargeter(make_config()), HeadRetargeter(replace(make_config(), mirror_pan=True))
+    for rt in (plain, mirror):
+        rt.anchor(pose_from_yaw_pitch(0, 0), (0.0, 70.0), 0.0)
+    a = plain.step(pose_from_yaw_pitch(10, 5), True, 0.02)
+    b = mirror.step(pose_from_yaw_pitch(10, 5), True, 0.02)
+    assert a.command_pan_deg == pytest.approx(10.0, abs=1e-4)
+    assert b.command_pan_deg == pytest.approx(-10.0, abs=1e-4)
+    assert b.command_tilt_deg == pytest.approx(a.command_tilt_deg)
 
 def test_disabled_axis_stays_at_anchor():
     rt = HeadRetargeter(make_config().with_axes("pan"))

@@ -491,6 +491,38 @@ def test_quest_view_sends_the_size_the_recorder_expects():
         assert argv[argv.index("--width") + 1] == "848" and argv[argv.index("--height") + 1] == "480"
 
 
+
+def test_head_mirror_toggle_is_kept_and_starts_the_head_mirrored(console):
+    """11.03 user: neck card mirror toggle, saved and applied when the head starts."""
+    assert "--mirror" not in console.build("head").argv  # default off
+    assert console.action("head_mirror:on")["ok"]
+    assert "--mirror" in console.build("head").argv
+    assert Console(ARM4090, "fake", log_root=console.log_root, probes=False, listen=False).settings["head_mirror"] is True
+    assert console.action("head_mirror:off")["ok"]
+    assert "--mirror" not in console.build("head").argv
+    assert not console.action("head_mirror:bogus")["ok"]
+    assert console.snapshot()["head_mirror_running"] is None  # head not running
+
+def test_headset_view_toggle_is_kept_and_sent_to_a_running_quest_view(console, monkeypatch):
+    """11.02 user: the console switches the headset between the room and the head camera."""
+    from motion_acq.console import probes
+
+    argv = console.build("quest_view").argv
+    assert argv[argv.index("--view") + 1] == "pip"  # default (11.02 user: room + robot camera window)
+    assert console.action("headset_view:camera")["ok"]  # not running: saved for the next start
+    argv = console.build("quest_view").argv
+    assert argv[argv.index("--view") + 1] == "camera"
+    assert Console(ARM4090, "fake", log_root=console.log_root, probes=False, listen=False).settings["headset_view"] == "camera"
+    sent = []
+    monkeypatch.setattr(console.sup, "is_running", lambda key: key == "quest_view")
+    monkeypatch.setattr(probes, "view_request", lambda view, timeout=2.0: sent.append(view) or {"ok": True, "view": view})
+    assert console.action("headset_view:passthrough")["ok"] and sent == ["passthrough"]
+    assert console.action("headset_view:pip")["ok"] and sent == ["passthrough", "pip"]
+    monkeypatch.setattr(probes, "view_request", lambda view, timeout=2.0: None)
+    assert not console.action("headset_view:camera")["ok"]  # quest-view did not answer
+    assert not console.action("headset_view:bogus")["ok"]
+
+
 def test_record_takes_the_head_camera_from_quest_view(tmp_path):
     launch = units.record(ARM4090, "real", "both", 0.5, streams={"head": 47101}, task="t", episodes=1,
                           output_dir=tmp_path, cameras=("head",))

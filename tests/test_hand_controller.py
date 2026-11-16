@@ -580,3 +580,20 @@ def test_a_blocked_fist_is_a_fault_the_arm_sees():
     assert ctl.mode is Mode.FAULT and "rest (fist) not reached" in ctl.fault_reason and not ctl.at_rest(rig.t)
     with pytest.raises(ValueError):
         ctl.set_arm_phase("dance")
+
+
+def test_follow_without_reference_take_still_learns_the_fingertip_rest_bias():
+    """11.04: the direct method skips the reference take, so the left index tip's 0.72 N was never removed."""
+    import dataclasses
+
+    rig = Rig(make_controller())
+    guard = rig.ctl.grip_guard
+    guard.config = dataclasses.replace(guard.config, bias_samples=20)  # the rig ticks at 30 Hz, the node at 120 Hz
+    rig.ctl.request_enable(True)
+    for _ in range(400):
+        rig.ctl.grip_guard.on_tips({"index": 0.72, "middle": 0.0}, rig.t + DT)
+        out = rig.step(POSE_ANGLES["open"])
+        if out.record["phase"] == "follow":
+            break
+    assert out.record["phase"] == "follow"
+    assert rig.ctl.grip_guard.tip_bias["index"] == pytest.approx(0.72)

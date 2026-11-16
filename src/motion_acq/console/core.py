@@ -29,9 +29,12 @@ from motion_acq.console.units import ROOT, Launch, Station, UnitError
 SPACE_UNITS = ("record", "arm", "arm_right", "arm_left", "head")
 ALLOWED_KEYS = {" ", "r", "q", "h", "\x1b", "\n", "y\n", "n\n"}
 CONFIRM_TTL_S = 120.0
+HEADSET_VIEW_KO = {"pip": "방 + 로봇캠(작은 창)", "camera": "로봇캠", "passthrough": "방(패스스루)"}
 DEFAULT_SETTINGS = {"user": "", "arm_side": "right", "scale": units.DEFAULT_SCALE,
                     "task": "teleop demonstration", "episodes": 10, "solo_s": 60,
-                    "webxr_arm_ok": ""}  # set once by the direction check: arms may follow the headset view
+                    "webxr_arm_ok": "",  # set once by the direction check: arms may follow the headset view
+                    "headset_view": "pip",  # 11.02 user: console toggle; default room + small head camera window
+                    "head_mirror": False}  # 11.03 user: neck card toggle; pan mirrors for an operator facing the robot
 SENSECOM = ROOT / "ros_ws/install/senseglove_com/share/senseglove_com/Linux/SenseCom_Linux_Latest/SenseCom.x86_64"
 HAND_NODE_VISIBLE_S = 20.0
 HAND_LINK_NOTE = (" 손: 노드가 꺼진 채 먼저 뜨고, 팔이 손을 주먹으로 쥔 뒤 차렷 -> 홈. 홈에서 손이 펴지면 1 초 동안 "
@@ -170,13 +173,13 @@ class Console:
         """also_running: units the same approval starts before this one (record: their streams)."""
         st, mode, s = self.station, self.mode, self.settings
         if key == "quest_view":
-            return units.quest_view(st, mode)
+            return units.quest_view(st, mode, str(self.settings["headset_view"]))
         if key == "mock_quest":
             if mode == "real":
                 raise UnitError("가짜 Quest 는 fake 모드에서만")
             return units.mock_quest(st)
         if key == "head":
-            return units.head(st, mode)
+            return units.head(st, mode, bool(s["head_mirror"]))
         if key == "arm":
             return units.arm(st, mode, str(s["arm_side"]), float(s["scale"]))
         if key in ("arm_right", "arm_left"):
@@ -447,6 +450,10 @@ class Console:
         if kind == "solo_stop":
             self._solo_stop.set()
             return {"ok": True}
+        if kind == "headset_view":
+            return self._headset_view(arg)
+        if kind == "head_mirror":
+            return self._head_mirror(arg)
         if kind == "quest" and arg == "front":
             return self._job("front", self._quest_front)
         if kind == "glove" and arg == "connect":
@@ -823,7 +830,7 @@ class Console:
             from motion_acq.quest_view.link import adb_env
 
             run([adb_path(), "forward", "--remove", "tcp:65432"], timeout=5, env=adb_env())
-            result = self._spawn(units.quest_view(self.station, self.mode))
+            result = self._spawn(units.quest_view(self.station, self.mode, str(self.settings["headset_view"])))
             if not result.get("ok"):
                 raise RuntimeError(result.get("error", "quest-view"))
         deadline = time.time() + 15
@@ -868,6 +875,38 @@ class Console:
             return list(self.station.hands)
         topics = ros.get("glove_topics") or {}
         return [side for side in self.station.hands if not topics.get(side)]
+
+    def _head_mirror(self, arg: str) -> dict:
+        """11.03 user: mirror the neck pan for an operator facing the robot. Saved in the settings and
+        read when the head starts, so a running head keeps its mode until it is restarted (switching
+        mid-follow would swing the head to the other side)."""
+        if arg not in ("on", "off"):
+            return {"ok": False, "error": "거울 모드는 on / off"}
+        with self.lock:
+            self.settings = {**self.settings, "head_mirror": arg == "on"}
+            self._settings_path().write_text(json.dumps(self.settings, ensure_ascii=False, indent=1))
+        state = "켬: 내가 왼쪽을 보면 로봇은 (마주 본) 내 왼쪽으로" if arg == "on" else "끔: 로봇 기준 같은 방향으로"
+        if self.sup.is_running("head"):
+            return {"ok": True, "text": f"목 거울 모드 {state}. 목을 정지 후 다시 시작하면 적용"}
+        return {"ok": True, "text": f"목 거울 모드 {state}"}
+
+    def _headset_view(self, view: str) -> dict:
+        """11.02 user: what the headset shows, the room (passthrough) or the head camera. Kept in the
+        settings (the next quest-view starts with it) and sent to a running quest-view without a restart.
+        The recorder gets the camera frames either way."""
+        from motion_acq.console import probes
+
+        if view not in units.HEADSET_VIEWS:
+            return {"ok": False, "error": f"화면은 {units.HEADSET_VIEWS} 중 하나"}
+        with self.lock:
+            self.settings = {**self.settings, "headset_view": view}
+            self._settings_path().write_text(json.dumps(self.settings, ensure_ascii=False, indent=1))
+        if not self.sup.is_running("quest_view"):
+            return {"ok": True, "text": "저장: 다음 [연결]부터"}
+        reply = probes.view_request(view)
+        if not (reply or {}).get("ok"):
+            return {"ok": False, "error": f"quest-view 가 화면을 못 바꿨다: {(reply or {}).get('text', '답 없음')}"}
+        return {"ok": True, "text": "헤드셋 화면: " + HEADSET_VIEW_KO[view]}
 
     def _direction(self, arg: str) -> dict:
         if arg == "on":
@@ -1022,9 +1061,15 @@ class Console:
             "direction": self.direction.snapshot(),
             "sensecom_installed": SENSECOM.exists(),
             "jobs": dict(self.jobs),
+            "head_mirror_running": self._head_mirror_running(),
             "solo": self.solo_state,
             "events": list(self.events)[-12:],
         }
+
+    def _head_mirror_running(self) -> bool | None:
+        """The mode the running head was started with (None: not running)."""
+        child = self.sup.get("head")
+        return None if child is None or not child.alive() else "--mirror" in child.argv
 
     def begin_shutdown(self) -> None:
         """No new starts from now on; every unit gets one SIGINT (safe pose)."""

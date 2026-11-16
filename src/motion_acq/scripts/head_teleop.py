@@ -23,6 +23,7 @@ import signal
 import sys
 import threading
 import time
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
@@ -86,6 +87,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
              "auto: anchor after --auto-start-delay-s of HMD tracking (default otherwise).",
     )
     p.add_argument("--torque-off-on-exit", action="store_true")
+    p.add_argument("--mirror", action="store_true",
+                   help="Mirror pan for an operator facing the robot (turn left -> head turns to robot right).")
     return p.parse_args(argv)
 
 
@@ -137,10 +140,11 @@ def main(argv: list[str] | None = None) -> None:
     rate_hz = args.rate_hz if args.rate_hz is not None else config.rate_hz
     if not 0.0 < rate_hz <= MAX_RATE_HZ:
         raise SystemExit(f"head.rate_hz {rate_hz} is outside (0, {MAX_RATE_HZ:g}].")
-    retarget = config.retarget.with_axes(args.axes)
+    retarget = replace(config.retarget.with_axes(args.axes), mirror_pan=args.mirror)
     log.info(
-        "Head %s backend, axes=%s, pan window [%.1f, %.1f], tilt window [%.1f, %.1f] deg, %.0f Hz.",
+        "Head %s backend, axes=%s, pan window [%.1f, %.1f], tilt window [%.1f, %.1f] deg, %.0f Hz%s.",
         args.backend, args.axes, *config.pan_window, *config.tilt_window, rate_hz,
+        ", MIRROR pan" if args.mirror else "",
     )
     driver = HeadDriver(
         build_bus(args, config), config.hardware,

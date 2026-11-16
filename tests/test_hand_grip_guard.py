@@ -153,6 +153,19 @@ def test_rest_bias_is_learnt_and_subtracted():
     assert g.ceilings(MEASURED, 1.0) == {"index_1": pytest.approx(0.83)}
 
 
+def test_fingertip_rest_offset_is_learnt_and_does_not_pin_the_finger():
+    """11.04 left index tip read 0.72 N in free air: over contact_cap_tip_n, the index was capped near open."""
+    g = guard_with(contact_cap_rad=0.07)
+    for _ in range(60):
+        g.on_tips({"index": 0.72, "middle": 0.0}, 1.0)
+        g.learn_rest(1.0)
+    g.on_tips({"index": 0.73, "middle": 0.0}, 1.0)
+    assert g.tips_now(1.0)["index"] == pytest.approx(0.01)
+    assert g.contact_ceilings({"index_1": 0.1}, {"index_1": 1.4}, 1.0) == {}
+    g.on_tips({"index": 0.72 + 0.6, "middle": 0.0}, 1.0)  # a real touch on top of the offset still caps
+    assert g.contact_ceilings({"index_1": 0.9}, {"index_1": 1.4}, 1.0) == {"index_1": pytest.approx(0.97)}
+
+
 def test_controller_sends_contact_speed_once_stalled_and_driver_speed_after():
     rig = Rig(make_controller())
     follow_fist_on_a_cup(rig, 500, steps=20)

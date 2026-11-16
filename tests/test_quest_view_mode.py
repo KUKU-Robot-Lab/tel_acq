@@ -76,6 +76,30 @@ def test_the_passthrough_view_keeps_the_room_while_the_camera_runs():
     assert _view_mode('m.frameLook("immersive-ar", true, "camera")')["camera"] is True
 
 
+@pytest.mark.skipif(NODE is None, reason="node is not installed")
+def test_pip_keeps_the_room_and_adds_the_small_camera_window():
+    """11.02 user: robot camera alone gave no depth for reaching the cup; the room stays, the camera is a window."""
+    look = _view_mode('m.frameLook("immersive-ar", true, "pip")')
+    assert look["camera"] is False and look["pip"] is True and look["clear"][3] == 0
+    assert _view_mode('m.frameLook("immersive-ar", false, "pip")')["pip"] is False  # no frames: room only
+    assert _view_mode('m.frameLook("immersive-ar", true, "passthrough")')["pip"] is False
+    vr = _view_mode('m.frameLook("immersive-vr", true, "pip")')  # no passthrough: full camera screen
+    assert vr["camera"] is True and vr["pip"] is False
+
+
+def test_pip_sends_video():
+    async def run() -> int:
+        shared = server.Shared(jpeg=b"\xff\xd8jpeg", jpeg_seq=1, view="pip")
+        app = server.build_app(shared, server.PoseBroadcast(), video_fps=30.0)
+        async with TestClient(TestServer(app)) as client:
+            ws = await client.ws_connect("/ws")
+            kinds = [(await ws.receive(timeout=2.0)).type.name for _ in range(2)]
+            await ws.close()
+            return kinds.count("BINARY")
+
+    assert asyncio.run(run()) == 1
+
+
 def test_passthrough_is_the_default_and_sends_no_video():
     assert server.parse_args([]).view == "passthrough"
     assert server.Shared().view == "passthrough"
@@ -146,3 +170,11 @@ def test_a_failed_start_ends_its_session_and_can_retry():
     run = _viewer_start("fail")
     assert run["first"].startswith("error") and run["ended"] == 1
     assert run["retry"] == "started" and run["active"] and run["frameLoops"] == 1
+
+
+@pytest.mark.skipif(NODE is None, reason="node is not installed")
+def test_mirrored_neck_flips_the_picture_only():
+    """11.03 user: with the neck pan mirrored the headset shows the picture flipped left-right."""
+    assert _view_mode('m.frameLook("immersive-ar", true, "pip", true).flipX') is True
+    assert _view_mode('m.frameLook("immersive-ar", true, "pip").flipX') is False
+    assert _view_mode('m.frameLook("immersive-ar", true, "pip", undefined).flipX') is False

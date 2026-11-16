@@ -186,10 +186,16 @@ def tcp_calibration(station: Station) -> tuple[Path, bool]:
 
 # -- Quest ------------------------------------------------------------------------
 
-def quest_view(station: Station, mode: str = "real") -> Launch:
+HEADSET_VIEWS = ("passthrough", "camera", "pip")  # macq quest-view --view (motion_acq.quest_view.server.VIEWS)
+
+
+def quest_view(station: Station, mode: str = "real", view: str = "passthrough") -> Launch:
     """Real: head camera + pose server for the headset page. Fake: a moving test pattern only
-    (the mock sender keeps TCP 65432), so a fake recording still has video."""
-    argv = (MACQ, "quest-view") + (() if _real(mode) else ("--test-pattern", "--no-pose-server"))
+    (the mock sender keeps TCP 65432), so a fake recording still has video. ``view``: what the
+    headset shows (11.02 user: the console toggles the room / the head camera)."""
+    if view not in HEADSET_VIEWS:
+        raise UnitError(f"headset view must be one of {HEADSET_VIEWS}")
+    argv = (MACQ, "quest-view", "--view", view) + (() if _real(mode) else ("--test-pattern", "--no-pose-server"))
     size = station.quest_view_size
     if size:
         argv += ("--width", str(size[0]), "--height", str(size[1]))
@@ -204,7 +210,7 @@ def mock_quest(station: Station) -> Launch:
 
 # -- head ---------------------------------------------------------------------------
 
-def head(station: Station, mode: str) -> Launch:
+def head(station: Station, mode: str, mirror: bool = False) -> Launch:
     if not station.has_head:
         raise UnitError(f"{station.name} has no head")
     real = _real(mode)
@@ -214,8 +220,11 @@ def head(station: Station, mode: str) -> Launch:
     argv = [MACQ, "head", "--backend", "real" if real else "fake", "--unlock", "key"]
     for port in targets:
         argv += ["--udp-target", f"127.0.0.1:{port}"]
+    if mirror:  # 11.03 user: operator faces the robot; pan mirrors (the arms stay as they are)
+        argv.append("--mirror")
     return Launch("head", "머리", tuple(argv), _base_env(station), pty=True, moves_robot=real,
-                  summary="머리가 home 으로 간 뒤 잠긴 채 기다린다. Space 로 HMD 따라가기/잠금(잠그면 home 복귀).",
+                  summary="머리가 home 으로 간 뒤 잠긴 채 기다린다. Space 로 HMD 따라가기/잠금(잠그면 home 복귀)."
+                          + (" 거울 모드: 좌우 반대로 돈다." if mirror else ""),
                   stop_grace_s=20.0)
 
 

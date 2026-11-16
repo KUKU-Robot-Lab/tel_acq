@@ -31,7 +31,8 @@ LOG_DIR="$ROOT/logs/nova2"
 DRIVER_PID="$LOG_DIR/driver.pid"
 CONNECT_TIMEOUT_S="${NOVA2_CONNECT_TIMEOUT_S:-10}"
 UP_TIMEOUT_S="${NOVA2_UP_TIMEOUT_S:-60}"
-PLAYER_LOG="$HOME/.config/unity3d/SenseGlove/SenseCom 1.9.0/Player.log"
+# SenseCom writes Player.log under its own version folder (1.9.0, 1.9.2, ...); take the newest.
+PLAYER_LOG="$(ls -t "$HOME"/.config/unity3d/SenseGlove/SenseCom*/Player.log 2>/dev/null | head -1)"
 SCAN_TIMEOUT_S="${NOVA2_SCAN_TIMEOUT_S:-15}"
 
 die() { echo "error: $*" >&2; exit 1; }
@@ -127,6 +128,11 @@ desktop_display() {
 
 cmd_sensecom() {
   local pids; pids="$(sensecom_pids)"
+  # 11.03: a SenseCom told to quit (window closed) drops the gloves but hangs instead of exiting,
+  # and SIGTERM/SIGINT do not end it. Say so instead of waiting on it for the gloves.
+  if [[ -n "$pids" ]] && grep -q "First time quitting" "$PLAYER_LOG" 2>/dev/null; then
+    die "SenseCom (PID ${pids//$'\n'/ }) is stuck quitting and holds no glove: kill -KILL it, then $0 up"
+  fi
   if [[ -n "$pids" ]]; then echo "SenseCom already running (PID ${pids//$'\n'/ })"; return 0; fi
   [[ -x "$SENSECOM" ]] || die "SenseCom missing: $SENSECOM (scripts/ros_ws_setup.sh --full)"
   local display; display="$(desktop_display)"

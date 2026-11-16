@@ -74,6 +74,7 @@ from motion_acq.hand.rh56f1 import N_SLOTS, Rh56f1Map
 COMMANDS = ("home", "follow", "fist", "auto")
 MEASURED_MARGIN = 100  # registers beyond the command range still accepted as plausible
 SENTINELS = (-1, 0, 65535)
+REST_BIAS_WAIT_S = 1.0  # at most this long at home for the force / fingertip rest bias before following
 
 
 class Mode(str, Enum):
@@ -159,6 +160,7 @@ class HandController:
         self._last_resend = -math.inf
         self.phase = Phase.TO_HOME
         self._phase_t0: float | None = None
+        self._home_since: float | None = None
         self.last_refusal: str | None = None
         self.home_rad = dict(retargeter.config.home_rad)
         self._home_registers = hand_map.to_registers(self.home_rad, side=side)
@@ -297,6 +299,7 @@ class HandController:
         """t None: the phase clock starts at the next tick (request_enable has no time)."""
         self.phase = phase
         self._phase_t0 = t
+        self._home_since = None
         self._operator_target = None
         if phase is not Phase.FOLLOW:
             self.grip_guard.release_touch()  # the next follow starts without old touch points
@@ -392,10 +395,17 @@ class HandController:
             self._take_reference(t)
             return step
         if self._at_home(t):
+            # home, open and still: learn the force and fingertip rest bias here too (the direct method
+            # has no reference take, 11.04: the left index tip's 0.72 N offset was never removed)
+            self.grip_guard.learn_rest(t)
+            if self._home_since is None:
+                self._home_since = t
             if self._hold_home():   # [홈], or the arm is home but does not follow the operator: wait open
                 if self.phase is not Phase.WAIT_ARM:
                     self._set_phase(Phase.WAIT_ARM, t)
                 return step
+            if not self.grip_guard.rest_learnt(t) and t - self._home_since < REST_BIAS_WAIT_S:
+                return step  # a moment at home for the bias before following
             cfg = self.retargeter.config
             self._reference, self.reference_note = [], None
             # direct (Nova2Dex, 10.11): the SDK calibrates the glove itself, there is nothing of ours to re-zero

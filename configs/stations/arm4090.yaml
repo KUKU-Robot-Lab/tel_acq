@@ -93,6 +93,9 @@ head:
     # which the user accepts.
     home_pitch_deg: -72.8
     down_gain: 2.0  # 10.12 user: below level the camera tilts 2x the HMD (36 deg down -> 72, the table)
+    # 11.02 user: then 30 deg further down. The 11.02 recording held the HMD ~19 deg down (camera ~39,
+    # table off the frame bottom); now 19 down -> ~68, level -> 30 down, 24 down -> ~78.
+    pitch_offset_deg: -30.0
   motor:
     model_number: 1240        # XC330-M288-T
     operating_mode: 3         # position control

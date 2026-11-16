@@ -162,6 +162,14 @@ def adb_path() -> str:
 QUEST_VIEW_URL = "http://127.0.0.1:8787"  # macq quest-view --port default
 
 
+def _local_open(request, timeout: float):
+    """urlopen for 127.0.0.1 that ignores http_proxy (11.03: a console started with a proxy in its
+    environment sent /front to the proxy and every [정면 맞추기] read as "quest-view 가 답하지 않는다")."""
+    import urllib.request
+
+    return urllib.request.build_opener(urllib.request.ProxyHandler({})).open(request, timeout=timeout)
+
+
 def front_request(method: str = "GET", timeout: float = 0.5) -> dict | None:
     """quest-view's robot front (10.11): GET the state, POST to keep the headset pose of now.
     None when quest-view does not answer."""
@@ -170,7 +178,24 @@ def front_request(method: str = "GET", timeout: float = 0.5) -> dict | None:
 
     request = urllib.request.Request(f"{QUEST_VIEW_URL}/front", method=method, data=b"" if method == "POST" else None)
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as reply:
+        with _local_open(request, timeout) as reply:
+            return json.loads(reply.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        return json.loads(exc.read().decode("utf-8") or "{}")
+    except (OSError, ValueError):
+        return None
+
+
+def view_request(view: str, timeout: float = 2.0) -> dict | None:
+    """Switch the headset view of a running quest-view (POST /view, no restart). None when it does not answer."""
+    import urllib.error
+    import urllib.request
+
+    request = urllib.request.Request(f"{QUEST_VIEW_URL}/view", method="POST",
+                                     data=json.dumps({"view": view}).encode("utf-8"),
+                                     headers={"Content-Type": "application/json"})
+    try:
+        with _local_open(request, timeout) as reply:
             return json.loads(reply.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
         return json.loads(exc.read().decode("utf-8") or "{}")

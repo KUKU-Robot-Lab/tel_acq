@@ -118,6 +118,16 @@ function nodeQuest(s) {
   const connect = btn("연결", { "data-action": "quest:connect" }, "primary");
   // 10.11 user: set up without wearing the headset (proximity sensor off + wake, then connect + VR)
   const offhead = btn("안 쓰고 시작", { "data-action": "quest:offhead", title: "근접 센서를 끄고 헤드셋을 깨운 뒤 연결 + VR 시작 (되돌리기: 자세히 > 근접 센서 원래대로)" }, "ghost");
+  // 11.02 user: the headset shows the room (passthrough) or the head camera; the recorder gets the camera either way
+  // 11.02 user: default room + robot camera window (depth from the room); the button steps pip -> camera -> room
+  const views = {
+    pip: { label: "화면: 방+로봇캠", next: "camera", title: "누르면 로봇캠(D435i) 전체 화면으로: 녹화되는 그림 그대로" },
+    camera: { label: "화면: 로봇캠", next: "passthrough", title: "누르면 방(패스스루)만: 영상 송출 없음" },
+    passthrough: { label: "화면: 방", next: "pip", title: "누르면 방 + 오른쪽 아래 로봇캠 작은 창으로" },
+  };
+  const curView = views[(s.settings || {}).headset_view] ? (s.settings || {}).headset_view : "pip";
+  const viewBtn = btn(views[curView].label, { "data-action": `headset_view:${views[curView].next}`, title: views[curView].title }, "ghost");
+  const viewNote = curView !== "passthrough" && q.link === "wifi" ? " · Wi-Fi 로 영상 송출: 자세 끊김이 늘 수 있음(USB 권장)" : "";
   if (jobRunning("quest")) return { ...n, tone: "live", state: "연결 중...", sub: "" };
   if (!real()) {
     if (running("mock_quest")) return { ...n, tone: "ok", state: "가짜 Quest", sub: running("quest_view") ? "테스트 영상 송출" : "" };
@@ -127,7 +137,7 @@ function nodeQuest(s) {
   if (s.quest_source === "external") return { ...n, tone: "bad", state: "콘솔 밖 프로그램이 65432 사용", sub: "자세히 보기" };
   if (!running("quest_view")) {
     return { ...n, tone: usb ? "mute" : "bad", state: usb ? "꺼짐" : (q.text || "확인 중"),
-             sub: q.awake === false ? "헤드셋 잠듦: 쓰면 깬다" : jobLine("quest"), actions: connect + (usb ? offhead : "") };
+             sub: q.awake === false ? "헤드셋 잠듦: 쓰면 깬다" : jobLine("quest"), actions: connect + (usb ? offhead : "") + viewBtn };
   }
   const last = qv ? parseFloat(qv.last) : NaN;
   if (qv && isFinite(last) && last < 3) {
@@ -137,31 +147,39 @@ function nodeQuest(s) {
       title: "로봇 정면을 보고 1 초 가만히 있다가 누르기: 양팔의 앞 / 목의 home 기준" }, front.set ? "ghost" : "go");
     const frontJob = job("front").state === "failed" ? ` · ${jobLine("front")}` : "";
     if (!front.set) {
-      return { ...n, tone: "warn", state: "정면 미설정: 팔·목 시작 안 됨", sub: (front.dropped || "로봇 정면을 보고 1 초 가만히, 그다음 [정면 맞추기]") + frontJob,
-               actions: frontBtn };
+      return { ...n, tone: "warn", state: "정면 미설정: 팔·목 시작 안 됨", sub: (front.dropped || "로봇 정면을 보고 1 초 가만히, 그다음 [정면 맞추기]") + frontJob + viewNote,
+               actions: frontBtn + viewBtn };
     }
     return { ...n, tone: "ok", state: "영상 송출 중 · 정면 설정됨",
-             sub: `정면 yaw ${front.yaw_deg}° · 자세 받는 곳 ${qv.clients} · 프레임 ${qv.frames}${frontJob}`, actions: frontBtn };
+             sub: `정면 yaw ${front.yaw_deg}° · 자세 받는 곳 ${qv.clients} · 프레임 ${qv.frames}${frontJob}${viewNote}`, actions: frontBtn + viewBtn };
   }
   return { ...n, tone: "warn", state: "페이지 열림: 헤드셋을 쓰고 [시작]", sub: jobLine("quest"),
-           actions: btn("시작", { "data-action": "quest:start" }, "go") + offhead };
+           actions: btn("시작", { "data-action": "quest:start" }, "go") + offhead + viewBtn };
 }
 
 function nodeNeck(s) {
   const n = { title: "목", dev: "다이나믹셀 XC330", sub: "" };
+  // 11.03 user: mirror mode for an operator facing the robot (pan only; read when the head starts)
+  const want = !!(s.settings || {}).head_mirror;
+  const mirrorBtn = btn(want ? "거울: 켬" : "거울: 끔", { "data-action": `head_mirror:${want ? "off" : "on"}`,
+    title: want ? "켬: 마주 보고 작업 (내가 왼쪽을 보면 로봇은 내 왼쪽으로). 누르면 끔" : "끔: 로봇 뒤/옆에서 같은 방향을 볼 때. 누르면 켬 (마주 보고 작업)" }, "ghost small");
   if (!running("head")) {
     const st = unitState("head");
-    return { ...n, tone: st ? st[0] : "mute", state: st ? st[1] : "꺼짐", actions: btn("시작", { "data-start": "head" }, "primary") };
+    return { ...n, tone: st ? st[0] : "mute", state: st ? st[1] : "꺼짐", sub: want ? "거울 모드" : "",
+             actions: btn("시작", { "data-start": "head" }, "primary") + mirrorBtn };
   }
+  const live = s.head_mirror_running;
+  const mirrorNote = live === true ? " · 거울" : "";
+  const pending = live !== null && live !== undefined && live !== want ? " · 다시 시작하면 거울 " + (want ? "켬" : "끔") : "";
   const h = s.head;
   let st = ["live", "기록 기다림"];
   if (h) st = h.returning ? ["live", "home 으로 복귀 중"] : h.locked ? ["ok", "잠김 (home): Space 로 따라가기"]
     : h.state === "hold" ? ["warn", "HMD 놓침: 멈춤"] : ["live", "머리 따라가는 중"];
   st = unitState("head", st);
-  const sub = h ? `pan ${fmt(h.meas_pan_deg - h.home_pan_deg)}° · tilt ${fmt(h.meas_tilt_deg - h.home_tilt_deg)}°` : "";
+  const sub = (h ? `pan ${fmt(h.meas_pan_deg - h.home_pan_deg)}° · tilt ${fmt(h.meas_tilt_deg - h.home_tilt_deg)}°` : "") + mirrorNote + pending;
   return { ...n, tone: st[0], state: st[1], sub,
            actions: btn("Space", { "data-key": "head", "data-text": " " }, "key small") +
-                    btn("정지", { "data-stop": "head" }, "danger small") };
+                    btn("정지", { "data-stop": "head" }, "danger small") + mirrorBtn };
 }
 
 function nodeGlove(s, side) {

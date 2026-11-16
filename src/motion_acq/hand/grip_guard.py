@@ -129,6 +129,9 @@ class GripGuard:
     in_contact: set[str] = field(default_factory=set)  # joints at contact speed
     _rest: dict[str, list[float]] = field(default_factory=dict)
     bias: dict[str, float] = field(default_factory=dict)
+    _tips_raw: tuple[dict[str, float], float] | None = None
+    _rest_tips: dict[str, list[float]] = field(default_factory=dict)
+    tip_bias: dict[str, float] = field(default_factory=dict)  # 11.04: left index tip read 0.72 N in free air
     touch: dict[str, float] = field(default_factory=dict)  # joint -> measured rad where it touched
     _motion: dict[str, deque] = field(default_factory=dict)  # joint -> (t, measured) over contact_stall_s
     _command: dict[str, float] = field(default_factory=dict)
@@ -166,10 +169,12 @@ class GripGuard:
         self.force = (joint_values(names, values), t)
 
     def on_tips(self, tips_n: Mapping[str, float], t: float) -> None:
-        self.tips = (dict(tips_n), t)
+        self._tips_raw = (dict(tips_n), t)
+        self.tips = ({f: max(v - self.tip_bias.get(f, 0.0), 0.0) for f, v in tips_n.items()}, t)
 
     def learn_rest(self, t: float) -> None:
-        """Called while the hand is home, open and still: the force reading of a free joint."""
+        """Called while the hand is home, open and still: the force reading of a free joint and of an
+        untouched fingertip (both drift; a fingertip offset over contact_cap_tip_n pinned that finger)."""
         force = self._fresh(self.force, t)
         for joint, value in force.items():
             samples = self._rest.setdefault(joint, [])
@@ -177,6 +182,17 @@ class GripGuard:
             del samples[:-500]
             if len(samples) >= self.config.bias_samples:
                 self.bias[joint] = sorted(samples)[len(samples) // 2]
+        for finger, value in self._fresh(self._tips_raw, t).items():  # same for the fingertip sensors
+            samples = self._rest_tips.setdefault(finger, [])
+            samples.append(value)
+            del samples[:-500]
+            if len(samples) >= self.config.bias_samples:
+                self.tip_bias[finger] = sorted(samples)[len(samples) // 2]
+
+    def rest_learnt(self, t: float) -> bool:
+        """Every fresh force / fingertip channel has its rest bias (no stream: nothing to wait for)."""
+        return (all(j in self.bias for j in self._fresh(self.force, t))
+                and all(f in self.tip_bias for f in self._fresh(self._tips_raw, t)))
 
     def relative_force(self, t: float) -> dict[str, float]:
         return {j: v - self.bias.get(j, 0.0) for j, v in self._fresh(self.force, t).items()}

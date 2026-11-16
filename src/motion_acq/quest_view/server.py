@@ -61,8 +61,9 @@ NO_POSE_WARN_S = 10.0
 HEAD_FRESH_S = 2.0  # head records younger than this keep the camera open
 # What the headset shows while the camera runs (10.12 user): "passthrough" = the room through the Quest
 # cameras (the operator watches the robot directly, true depth), "camera" = the head camera picture.
+# "pip" (11.02 user) = the room plus the head camera as a small head-locked window (bottom right).
 # The recorder gets the camera frames either way.
-VIEWS = ("passthrough", "camera")
+VIEWS = ("passthrough", "camera", "pip")
 
 
 @dataclass
@@ -377,7 +378,7 @@ async def _push(ws: web.WebSocketResponse, shared: Shared, video_fps: float) -> 
     while not ws.closed:
         with shared.lock:
             jpeg, seq = shared.jpeg, shared.jpeg_seq
-        if jpeg is not None and seq != sent_seq and shared.view == "camera":
+        if jpeg is not None and seq != sent_seq and shared.view != "passthrough":
             await ws.send_bytes(jpeg)  # passthrough: no video over the headset Wi-Fi at all
             sent_seq = seq
         now = time.monotonic()
@@ -467,7 +468,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--camera-on", choices=("demand", "always"), default="demand",
                    help="demand: only while the neck runs or a recorder reads (default)")
     p.add_argument("--view", choices=VIEWS, default="passthrough",
-                   help="headset view while the camera runs: the room (default, 10.12) or the head camera")
+                   help="headset view while the camera runs: the room (default, 10.12), the head camera, "
+                        "or the room with the head camera as a small window (pip)")
     p.add_argument("--no-pose-server", action="store_true",
                    help="no TCP 65432 / sync (the mock sender serves poses; fake recording with video)")
     return p.parse_args(argv)
