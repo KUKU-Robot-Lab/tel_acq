@@ -597,3 +597,20 @@ def test_follow_without_reference_take_still_learns_the_fingertip_rest_bias():
             break
     assert out.record["phase"] == "follow"
     assert rig.ctl.grip_guard.tip_bias["index"] == pytest.approx(0.72)
+
+
+def test_glove_angles_come_from_the_raw_glove_when_control_uses_sdk_values():
+    """bumsu 11.17: method direct fed only sdk_* values, so every recorded glove angle was 0."""
+    from motion_acq.hand.nova2 import glove_joint_names
+
+    ctl = make_controller()
+    names = [n[2:] for n in glove_joint_names("right")]
+    raw = {n: 0.01 * i for i, n in enumerate(names)}
+    ctl.on_glove({"sdk_nflex_index": 0.3, "sdk_thumb_0_x": 0.1}, 1.0)
+    assert ctl.tick(1.0, subscribers_ready=True).record["glove_angles"] is None
+    ctl.on_glove_record(raw, 1.0)
+    assert ctl.tick(1.05, subscribers_ready=True).record["glove_angles"] == [raw[n] for n in names]
+    assert ctl.tick(2.0, subscribers_ready=True).record["glove_angles"] is None  # stale raw glove: no data
+    ctl.on_glove(POSE_ANGLES["open"], 2.0)  # other methods: the control input itself, as before
+    assert ctl.tick(2.0, subscribers_ready=True).record["glove_angles"] == [
+        float(POSE_ANGLES["open"][n]) for n in names]

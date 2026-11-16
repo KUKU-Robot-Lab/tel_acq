@@ -67,7 +67,10 @@ def _ros_command(command: str, *, fake: bool) -> list[str]:
     env = f"export ROS_DOMAIN_ID={FAKE_DOMAIN} ROS_LOCALHOST_ONLY=1; " if fake else ""
     script = (
         f"set +u; source /opt/ros/{distro}/setup.bash; source {rc_ws}/setup.bash; "
-        f"source {ROOT}/ros_ws/install/setup.bash; {env}exec {command}"
+        f"source {ROOT}/ros_ws/install/setup.bash; "
+        # bumsu 11.17: ros_ws/install is the original's (symlink); run this checkout's hand package and motion_acq
+        f"export PYTHONPATH={ROOT}/ros_ws/src/motion_acq_hand:$PYTHONPATH MOTION_ACQ_SRC={ROOT}/src; "
+        f"{env}exec {command}"
     )
     return ["bash", "-c", script]
 

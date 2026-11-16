@@ -154,6 +154,8 @@ class HandController:
         self.fault_reason: str | None = None
         self.want_enable = False
         self.glove: tuple[Mapping[str, float], float] | None = None
+        # bumsu 11.17: raw Nova 2 angles for the dataset only (method direct controls from the SDK values)
+        self.glove_record: tuple[Mapping[str, float], float] | None = None
         self._glove_changed_t = -math.inf  # last arrival whose angles differed from the previous
         self.glove_errors = 0
         self.measured: tuple[list[int], int, float] | None = None  # registers, hand_id, t
@@ -188,6 +190,10 @@ class HandController:
         if self.glove is None or dict(angles) != dict(self.glove[0]):
             self._glove_changed_t = t
         self.glove = (angles, t)
+
+    def on_glove_record(self, angles: Mapping[str, float], t: float) -> None:
+        """Raw senseglove_ros angles kept for recording only; never used to move the hand."""
+        self.glove_record = (angles, t)
 
     def glove_frozen(self, t: float) -> bool:
         return self.glove is not None and t - self._glove_changed_t > self.config.glove_frozen_s
@@ -330,16 +336,20 @@ class HandController:
             return None
         return self.hand_map.to_rad(self.measured[0], side=self.side)
 
-    def _glove_vector(self) -> list[float] | None:
-        """Raw glove angles in glove_joint_names(side) order (dataset layout)."""
-        if self.glove is None:
-            return None
-        angles = self.glove[0]
+    def _glove_vector(self, t: float) -> list[float] | None:
+        """Raw glove angles in glove_joint_names(side) order (dataset layout).
+
+        From the control input when it has them, else (method direct: SDK values only) from the
+        recording-only senseglove_ros angles while they are fresh."""
         prefix = len(SIDE_PREFIX[self.side]) + 1
-        try:
-            return [float(angles[name[prefix:]]) for name in glove_joint_names(self.side)]
-        except KeyError:
-            return None
+        names = [name[prefix:] for name in glove_joint_names(self.side)]
+        sources = [self.glove]
+        if self.glove_record is not None and t - self.glove_record[1] <= self.config.glove_stale_s:
+            sources.append(self.glove_record)
+        for source in sources:
+            if source is not None and all(n in source[0] for n in names):
+                return [float(source[0][n]) for n in names]
+        return None
 
     # -- control ----------------------------------------------------------
     def _measured_fresh(self, t: float) -> bool:
@@ -550,7 +560,7 @@ class HandController:
             "registers": out.angle,
             "measured_registers": None if self.measured is None else self.measured[0],
             "measured_rad": self._measured_rad(),
-            "glove_angles": self._glove_vector(),
+            "glove_angles": self._glove_vector(t),
             "hand_id": out.hand_id,
             **sensors,
             "haptics": out.haptics.to_dict(),
