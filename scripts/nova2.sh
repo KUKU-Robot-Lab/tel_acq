@@ -5,6 +5,7 @@
 #   scripts/nova2.sh status                    # adapter, gloves, SenseCom, glove topics
 #   scripts/nova2.sh driver                    # glove driver (nova2.launch.py) in the background, logged
 #   scripts/nova2.sh stop                      # stop that driver (its whole process group)
+#   scripts/nova2.sh down                      # stop the driver and SenseCom (macq console quit does this)
 #   scripts/nova2.sh connect [both|right|left] # fallback: BlueZ connect (bumsu's connect_senseglove.py)
 #   scripts/nova2.sh disconnect [both|right|left]
 #
@@ -178,7 +179,7 @@ cmd_stop() {
   # The driver's whole process group (launch + ros2_control_node + robot_state_publisher), by its PID file.
   [[ -f "$DRIVER_PID" ]] || { echo "no glove driver PID file ($DRIVER_PID)"; return 0; }
   local pid; pid="$(cat "$DRIVER_PID")"
-  if [[ ! "$pid" =~ ^[0-9]+$ ]] || ! tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null | grep -q "nova2.launch.py"; then
+  if [[ ! "$pid" =~ ^[0-9]+$ ]] || ! tr '\0' ' ' 2>/dev/null < "/proc/$pid/cmdline" | grep -q "nova2.launch.py"; then
     echo "PID $pid is not the glove driver (already gone?); removing the PID file"; rm -f "$DRIVER_PID"; return 0
   fi
   kill -INT -- "-$pid" 2>/dev/null || true
@@ -188,6 +189,22 @@ cmd_stop() {
   kill -0 -- "-$pid" 2>/dev/null && die "glove driver group $pid still alive"
   rm -f "$DRIVER_PID"
   echo "glove driver stopped (group $pid)"
+}
+
+cmd_down() {
+  # Both run detached (setsid) and outlived every console quit until 11.17. Driver first:
+  # it refuses to run without SenseCom. A SenseCom stuck quitting ignores SIGTERM (11.03): KILL after 5 s.
+  cmd_stop
+  local pids; pids="$(sensecom_pids)"
+  [[ -n "$pids" ]] || { echo "SenseCom not running"; return 0; }
+  # shellcheck disable=SC2086
+  kill -TERM $pids 2>/dev/null || true
+  for _ in $(seq 1 10); do [[ -z "$(sensecom_pids)" ]] && break; sleep 0.5; done
+  pids="$(sensecom_pids)"
+  # shellcheck disable=SC2086
+  [[ -z "$pids" ]] || { kill -KILL $pids 2>/dev/null || true; sleep 1; }
+  [[ -z "$(sensecom_pids)" ]] || die "SenseCom still alive (PID $(sensecom_pids | paste -sd' '))"
+  echo "SenseCom stopped"
 }
 
 need_controller() {
@@ -223,6 +240,7 @@ case "${1:-status}" in
   sensecom) cmd_sensecom ;;
   driver) cmd_driver ;;
   stop) cmd_stop ;;
+  down) cmd_down ;;
   up) cmd_up "$which" ;;
-  *) die "usage: $0 {up|driver|stop|status|sensecom|connect|disconnect} [both|right|left]" ;;
+  *) die "usage: $0 {up|driver|stop|down|status|sensecom|connect|disconnect} [both|right|left]" ;;
 esac

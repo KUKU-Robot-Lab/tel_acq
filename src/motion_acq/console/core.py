@@ -16,6 +16,7 @@ import json
 import os
 import secrets
 import string
+import subprocess
 import threading
 import time
 from pathlib import Path
@@ -1080,6 +1081,22 @@ class Console:
             self.pending.clear()
         self.direction.stop()
         self.stop_all()
+
+    def stop_gloves(self) -> str:
+        """Quit, after the units: the glove driver and SenseCom run detached from the supervisor
+        (nova2.sh setsid), so stop_all never reached them and they outlived the console (11.17 user)."""
+        if self.mode != "real" or not self.station.hands:
+            return ""
+        left = [k for k in self.sup.running() if k.startswith("hand_")]
+        if left:  # a hand node holds on frozen glove data: leave the gloves to it
+            return f"장갑 드라이버·SenseCom 을 남김: {', '.join(left)} 이 아직 돈다 (scripts/nova2.sh down)"
+        try:
+            out = subprocess.run(["bash", str(ROOT / "scripts" / "nova2.sh"), "down"], capture_output=True,
+                                 text=True, timeout=40)
+        except subprocess.TimeoutExpired:
+            return "scripts/nova2.sh down 이 40 s 안에 끝나지 않았다: 장갑 드라이버·SenseCom 확인"
+        text = " / ".join(line for line in (out.stdout + out.stderr).splitlines() if line.strip())
+        return f"장갑 정리{'' if out.returncode == 0 else ' 실패'}: {text}"
 
     def wait_all(self, timeout_s: float) -> list[str]:
         deadline = time.time() + timeout_s

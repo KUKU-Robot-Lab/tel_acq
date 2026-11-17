@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from motion_acq.console import phases, probes, units
+from motion_acq.console import core, phases, probes, units
 from motion_acq.console.core import Console
 from motion_acq.console.supervisor import Supervisor, left_behind
 from motion_acq.sidecar import parse_udp_targets
@@ -1019,3 +1019,16 @@ def test_record_takes_the_wrist_cameras_without_quest_view(tmp_path, monkeypatch
         argv = console.build("record").argv
         got = argv[argv.index("--cameras") + 1] if "--cameras" in argv else None
         assert got == expected, (mode, quest_view, got)
+
+
+def test_quit_stops_gloves_only_in_real_mode_and_after_the_hands(tmp_path, monkeypatch):
+    calls = []
+    monkeypatch.setattr(core.subprocess, "run", lambda argv, **kw: calls.append(argv) or
+                        core.subprocess.CompletedProcess(argv, 0, "SenseCom stopped\n", ""))
+    assert Console(ARM4090, "fake", log_root=tmp_path / "f", probes=False, listen=False).stop_gloves() == ""
+    real = Console(ARM4090, "real", log_root=tmp_path / "r", probes=False, listen=False)
+    monkeypatch.setattr(real.sup, "running", lambda: ["hand_right"])
+    assert "남김" in real.stop_gloves() and not calls
+    monkeypatch.setattr(real.sup, "running", lambda: [])
+    assert real.stop_gloves() == "장갑 정리: SenseCom stopped"
+    assert calls[0][-1] == "down"

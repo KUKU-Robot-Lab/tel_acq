@@ -132,6 +132,9 @@ async def serve(console, port: int, *, window: bool) -> None:
             break
         log.warning("still stopping: %s (the window stays usable; Ctrl+C again leaves them)", ", ".join(
             f"{key} (PID {console.sup.get(key).pid})" for key in left))
+    gloves = await asyncio.to_thread(console.stop_gloves)
+    if gloves:
+        log.info("%s", gloves)
     if console.probes:
         console.probes.close()
     await runner.cleanup()
