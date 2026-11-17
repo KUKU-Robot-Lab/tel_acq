@@ -7,6 +7,12 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 STATION="${MACQ_STATION:-arm4090}"
 CFG="$ROOT/configs/stations/$STATION.yaml"
 FAIL=0
+# bumsu 11.18: with a vision: section the Quest and the cameras are on that PC; check them there over ssh
+VSSH=$(awk '/^vision:/{v=1;next} v&&/^[^ #]/{v=0} v&&$1=="ssh:"{print $2}' "$CFG" 2>/dev/null)
+vrun() {  # run a shell command where the Quest and cameras are
+  if [ -n "$VSSH" ]; then ssh -o BatchMode=yes -o ConnectTimeout=3 "$VSSH" "$1"; else bash -c "$1"; fi
+}
+ADB='a=$(command -v adb || echo "$HOME/opt/platform-tools/adb"); "$a"'
 
 ok()   { printf '  \e[32m[OK]\e[0m   %s\n' "$1"; }
 bad()  { printf '  \e[31m[실패]\e[0m %s\n' "$1"; shift; for h in "$@"; do printf '         → %s\n' "$h"; done; FAIL=$((FAIL+1)); }
@@ -57,19 +63,27 @@ else
 fi
 note "목 모터 전원이 켜져 있다"
 
-step "0-5. 손목 D405 두 대"
-n=$(lsusb | grep -c 8086:0b5b)
+if [ -n "$VSSH" ]; then
+  step "0-0. 영상 PC ($VSSH: Quest·카메라)"
+  if vrun true 2>/dev/null; then ok "ssh 접속됨 (비밀번호 없이)"
+  else bad "영상 PC 에 ssh 안 됨" "이 PC 에서 한 번: ssh-copy-id $VSSH" "LAN 선과 영상 PC 전원 확인" "ssh 가 안 되면 아래 영상 PC 항목도 모두 실패로 나온다"; fi
+  n=$(vrun "lsusb | grep -c 8086:0b3a" 2>/dev/null)
+  [ "${n:-0}" -ge 1 ] && ok "머리 D435i 잡힘 (영상 PC)" || bad "영상 PC 에 머리 D435i 없음" "D435i USB 를 영상 PC 에 꽂는다"
+fi
+
+step "0-5. 손목 D405 두 대${VSSH:+ (영상 PC)}"
+n=$(vrun "lsusb | grep -c 8086:0b5b" 2>/dev/null); n=${n:-0}
 [ "$n" -eq 2 ] && ok "lsusb 에 D405 $n 대" || bad "D405 가 $n 대 (2 대여야 함)" "손목 카메라 USB 케이블을 확인한다"
 for side in right_wrist left_wrist; do
   dev=$(grep -A2 "^  $side:" "$CFG" 2>/dev/null | grep -o '/dev/v4l/[^ ]*')
   [ -z "$dev" ] && { note "$side: $STATION 설정에 없음 (건너뜀)"; continue; }
-  if [ ! -e "$dev" ]; then bad "$side 장치 없음: ${dev##*_}" "그 손의 D405 케이블을 확인한다"; continue; fi
-  u=$(fuser "$dev" 2>/dev/null | xargs)
+  if ! vrun "test -e $dev" 2>/dev/null; then bad "$side 장치 없음: ${dev##*_}" "그 손의 D405 케이블을 확인한다"; continue; fi
+  u=$(vrun "fuser $dev 2>/dev/null" 2>/dev/null | xargs)
   [ -z "$u" ] && ok "$side 잡힘, 쓰는 프로세스 없음" || bad "$side 를 PID $u 가 쓰는 중" "RealSense Viewer·미리보기 창을 닫는다"
 done
 
-step "0-6. Quest 3"
-a=$(adb devices -l 2>/dev/null)
+step "0-6. Quest 3${VSSH:+ (영상 PC)}"
+a=$(vrun "$ADB devices -l" 2>/dev/null)
 if grep -q "model:Quest_3" <<<"$a"; then ok "Quest 3 연결·허용됨"
 elif grep -q "unauthorized" <<<"$a"; then bad "Quest 가 unauthorized" "헤드셋을 쓰고 'USB 디버깅 허용'을 누른다 (항상 허용 체크)"
 else bad "Quest 없음" "USB-C 로 꽂고 헤드셋을 켠다 (개발자 모드, Quest Link 는 켜지 않는다)"; fi

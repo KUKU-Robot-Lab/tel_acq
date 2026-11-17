@@ -43,7 +43,10 @@ class DirectionCheck:
     def active(self) -> bool:
         return self.provider is not None
 
-    def start(self) -> None:
+    def start(self, quest_ip: str | None = None) -> None:
+        """quest_ip: where quest-view runs (bumsu 11.18: the vision PC in real mode), else the rig's."""
+        import dataclasses
+
         from motion_acq.calibration.control_tcp import ControllerTcpCalibration
         from motion_acq.robots.utils import IDENTITY_POSE7
         from motion_acq.tracking.meta_quest import MetaQuestConfig, MetaQuestTrackingProvider
@@ -53,7 +56,10 @@ class DirectionCheck:
                 return
             identity = IDENTITY_POSE7.astype(np.float32)
             calibration = ControllerTcpCalibration(left=identity.copy(), right=identity.copy(), source=None)
-            provider = MetaQuestTrackingProvider(config=MetaQuestConfig.from_yaml(self.rig_config),
+            config = MetaQuestConfig.from_yaml(self.rig_config)
+            if quest_ip:
+                config = dataclasses.replace(config, quest_ip=quest_ip)
+            provider = MetaQuestTrackingProvider(config=config,
                                                  calibration=calibration, reset_workspace_on_x=False)
             provider.start()
             self.provider, self.base, self.started_at, self.error = provider, None, time.time(), ""

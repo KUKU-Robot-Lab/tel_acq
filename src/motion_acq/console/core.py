@@ -192,6 +192,8 @@ class Console:
             # bumsu 11.16: the head camera only through quest-view; wrist D405s (opencv) on their own, real mode only
             cameras = tuple(c for c in st.cameras if (self.sup.is_running("quest_view")
                             if st.camera_type(c) == "quest-view" else mode == "real"))
+            if units.real_vision(st, mode):  # bumsu 11.18: the vision PC records the cameras (record_video)
+                cameras = ()
             return units.record(st, mode, str(s["arm_side"]), float(s["scale"]), streams=streams,
                                 task=str(s["task"]), episodes=int(s["episodes"]), output_dir=out, cameras=cameras)
         if key.startswith("hand_"):
@@ -347,19 +349,47 @@ class Console:
         return self._spawn(launches[0], confirmed=launches[0].moves_robot)
 
     def _spawn(self, launch: Launch, *, confirmed: bool = False) -> dict:
+        if launch.key == "record" and units.real_vision(self.station, self.mode):
+            video = self._start_record_video(launch)
+            if not video["ok"]:
+                return video
         with self.lock:
             if self.closing:
                 return {"ok": False, "error": "콘솔이 종료 중이다"}
             try:
                 child = self.sup.start(launch.key, list(launch.argv), cwd=ROOT, env={**os.environ, **launch.env},
-                                       pty=launch.pty)
+                                       pty=launch.pty, remote=launch.remote)
             except (RuntimeError, OSError, ValueError) as exc:
+                if launch.key == "record":
+                    self.sup.stop("record_video")  # no recorder: do not leave the cameras recording
                 return {"ok": False, "error": str(exc)}
             if launch.key in SPACE_UNITS:
                 self.space_target = launch.key
         self.intent("start", key=launch.key, confirmed=confirmed, command=launch.display(), pid=child.pid)
         self.event("info", f"{launch.title} 시작 (PID {child.pid})")
         return {"ok": True, "pid": child.pid}
+
+    def _start_record_video(self, record: Launch) -> dict:
+        """bumsu 11.18: the cameras on the vision PC record next to the recorder, into <its folder>_video,
+        and stop when the recorder ends (Q, [정지], [모두 정지], solo): a watcher, so every path is covered."""
+        out = Path(record.argv[record.argv.index("--output-dir") + 1]).name + "_video"
+        if not self.sup.is_running("record_video"):
+            try:
+                reply = self._spawn(units.record_video(self.station, self.mode, out))
+            except UnitError as exc:
+                return {"ok": False, "error": f"영상 녹화: {exc}"}
+            if not reply["ok"]:
+                return {"ok": False, "error": f"영상 녹화를 못 켰다: {reply['error']}"}
+
+        def follow() -> None:
+            time.sleep(5.0)  # the recorder is started right after this returns
+            while self.sup.is_running("record"):
+                time.sleep(1.0)
+            if self.sup.stop("record_video"):
+                self.event("info", "녹화가 끝나 영상 녹화도 정지(마지막 조각 저장)")
+
+        threading.Thread(target=follow, daemon=True, name="console-record-video").start()
+        return {"ok": True}
 
     # -- stopping and keys ------------------------------------------------------------------
     def stop(self, key: str) -> dict:
@@ -832,7 +862,12 @@ class Console:
                 raise RuntimeError(" / ".join(problems))
             from motion_acq.quest_view.link import adb_env
 
-            run([adb_path(), "forward", "--remove", "tcp:65432"], timeout=5, env=adb_env())
+            if units.real_vision(self.station, self.mode):  # the HandUMI forward lives on the vision PC's adb
+                # shortcut: no ANDROID_SERIAL there; fails quietly if the headset is on USB and Wi-Fi at once.
+                run(list(units.remote_argv(self.station, ("bash", "-c", 'a=$(command -v adb || echo "$HOME/opt/'
+                                           'platform-tools/adb"); "$a" forward --remove tcp:65432'), tty=False)), 8)
+            else:
+                run([adb_path(), "forward", "--remove", "tcp:65432"], timeout=5, env=adb_env())
             result = self._spawn(units.quest_view(self.station, self.mode, str(self.settings["headset_view"])))
             if not result.get("ok"):
                 raise RuntimeError(result.get("error", "quest-view"))
@@ -915,7 +950,8 @@ class Console:
         if arg == "on":
             if gates.quest_source(self) not in ("view", "mock"):
                 return {"ok": False, "error": "방향 확인은 헤드셋 영상 모드(또는 가짜 Quest)에서: 먼저 [연결]·[시작]"}
-            self.direction.start()
+            vision = units.real_vision(self.station, self.mode)
+            self.direction.start(vision["host"] if vision else None)
         elif arg == "off":
             self.direction.stop()
         elif arg == "rebase":
@@ -946,8 +982,10 @@ class Console:
                  {"name": "로봇 팔", "ok": not arms, "detail": "팔 원격조작을 먼저 정지" if arms
                   else {"right": "오른팔", "left": "왼팔", "both": "양팔"}[str(self.settings["arm_side"])]}]
         if st.cameras:
+            video_pc = units.real_vision(st, self.mode)
             items.append({"name": "카메라 영상", "ok": "quest_view" in running,
-                          "detail": "quest-view 영상" if "quest_view" in running else "Quest [연결] 필요"})
+                          "detail": ("Quest [연결] 필요" if "quest_view" not in running else
+                                     f"영상 PC {video_pc['host']} 에서 녹화" if video_pc else "quest-view 영상")})
         if st.has_head:
             items.append({"name": "목", "ok": "head" in running, "detail": "실행 중" if "head" in running else "꺼짐"})
         for side in st.hands:

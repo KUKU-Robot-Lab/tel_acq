@@ -13,6 +13,7 @@ motion_acq never starts the hand driver: the s2r console brings it up.
 
 from __future__ import annotations
 
+import shlex
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -62,6 +63,12 @@ class Station:
     def sidecars(self) -> dict[str, int]:
         raw = (self.rig.get("recording") or {}).get("sidecars") or {}
         return {str(k): int(v) for k, v in raw.items()}
+
+    @property
+    def vision(self) -> dict | None:
+        """bumsu 11.18: the PC with the Quest and the cameras ({host, ssh, root}); None = all on this PC."""
+        value = self.rig.get("vision")
+        return value if isinstance(value, dict) and value.get("ssh") and value.get("host") else None
 
     @property
     def has_head(self) -> bool:
@@ -126,10 +133,35 @@ class Launch:
     moves_robot: bool = False       # real mode: the operator confirms the exact argv first
     summary: str = ""               # what moves, in Korean
     stop_grace_s: float = 10.0      # a graceful stop (safe pose) may take this long
+    remote: bool = False            # runs on the vision PC over ssh -tt: stop with Ctrl+C on the pty, not SIGINT
 
     def display(self) -> str:
         env = " ".join(f"{k}={v}" for k, v in sorted(self.env.items()))
         return (env + " " if env else "") + " ".join(self.argv)
+
+
+# shortcut: a new ssh per call (no ControlMaster); add one if the 2.5 s Quest probe gets slow.
+SSH_OPTS = ("-o", "BatchMode=yes", "-o", "ConnectTimeout=3", "-o", "ServerAliveInterval=2", "-o", "ServerAliveCountMax=3")
+REMOTE_MACQ = ".venv/bin/macq"
+
+
+def remote_argv(station: Station, argv: tuple[str, ...], env: dict[str, str] | None = None, *,
+                tty: bool = True) -> tuple[str, ...]:
+    """argv run on the vision PC from its repo root: ssh -tt so Ctrl+C written to our pty reaches it as SIGINT."""
+    vision = station.vision
+    if vision is None:
+        raise UnitError(f"{station.name} has no vision PC")
+    root = str(vision.get("root") or "~/bumsu/motion_acq_vision")
+    cd = f'cd "$HOME"/{shlex.quote(root[2:])}' if root.startswith("~/") else f"cd {shlex.quote(root)}"
+    assigns = [f"{k}={shlex.quote(v)}" for k, v in sorted({**(env or {}), "PYTHONUNBUFFERED": "1"}.items())]
+    command = f"{cd} && exec env {' '.join(assigns)} {' '.join(shlex.quote(a) for a in argv)}"
+    return ("ssh", "-tt" if tty else "-T", *SSH_OPTS, str(vision["ssh"]), command)
+
+
+def real_vision(station: Station, mode: str) -> dict | None:
+    """The vision PC in real mode. Fake keeps everything on this PC (the mock Quest and the test pattern
+    share this PC's clock, so a fake recording still lines up)."""
+    return station.vision if _real(mode) else None
 
 
 def _real(mode: str) -> bool:
@@ -199,11 +231,19 @@ def quest_view(station: Station, mode: str = "real", view: str = "passthrough") 
     headset shows (11.02 user: the console toggles the room / the head camera)."""
     if view not in HEADSET_VIEWS:
         raise UnitError(f"headset view must be one of {HEADSET_VIEWS}")
-    argv = (MACQ, "quest-view", "--view", view) + (() if _real(mode) else ("--test-pattern", "--no-pose-server"))
+    vision = real_vision(station, mode)
+    argv = (REMOTE_MACQ if vision else MACQ, "quest-view", "--view", view) + (
+        () if _real(mode) else ("--test-pattern", "--no-pose-server"))
     size = station.quest_view_size
     if size:
         argv += ("--width", str(size[0]), "--height", str(size[1]))
-    return Launch("quest_view", "헤드셋 영상 서버", argv, _base_env(station), stop_grace_s=5.0)
+    if vision is None:
+        return Launch("quest_view", "헤드셋 영상 서버", argv, _base_env(station), stop_grace_s=5.0)
+    argv += ("--bind", str(vision["host"]))
+    if vision.get("console_host"):
+        argv += ("--allow", str(vision["console_host"]))
+    return Launch("quest_view", f"헤드셋 영상 서버 ({vision['host']})", remote_argv(station, argv, _base_env(station)),
+                  pty=True, remote=True, stop_grace_s=8.0)
 
 
 def mock_quest(station: Station) -> Launch:
@@ -218,12 +258,16 @@ def head(station: Station, mode: str, mirror: bool = False) -> Launch:
     if not station.has_head:
         raise UnitError(f"{station.name} has no head")
     real = _real(mode)
-    targets = [QUEST_VIEW_HEAD_PORT, CONSOLE_HEAD_PORT]
+    vision = real_vision(station, mode)
+    quest_view_host = vision["host"] if vision else "127.0.0.1"  # quest-view's head status line
+    targets = [(quest_view_host, QUEST_VIEW_HEAD_PORT), ("127.0.0.1", CONSOLE_HEAD_PORT)]
     if "head" in station.sidecars:
-        targets.append(station.sidecars["head"])
+        targets.append(("127.0.0.1", station.sidecars["head"]))
     argv = [MACQ, "head", "--backend", "real" if real else "fake", "--unlock", "key"]
-    for port in targets:
-        argv += ["--udp-target", f"127.0.0.1:{port}"]
+    for host, port in targets:
+        argv += ["--udp-target", f"{host}:{port}"]
+    if vision:
+        argv += ["--quest-ip", str(vision["host"])]
     if mirror:  # 11.03 user: operator faces the robot; pan mirrors (the arms stay as they are)
         argv.append("--mirror")
     return Launch("head", "머리", tuple(argv), _base_env(station), pty=True, moves_robot=real,
@@ -245,6 +289,9 @@ def _arm_common(station: Station, mode: str, side: str, scale: float) -> list[st
         argv.append("--skip-can-repair")  # s2r owns the CAN links on this station
     if not real:
         argv += ["--fake-robot", "--no-sounds"]
+    vision = real_vision(station, mode)
+    if vision:  # poses and their time-sync from quest-view on the vision PC
+        argv += ["--quest-ip", str(vision["host"])]
     return argv
 
 
@@ -301,6 +348,19 @@ def record(station: Station, mode: str, side: str, scale: float, *, streams: dic
                   moves_robot=_real(mode),
                   summary=f"{SIDE_KO[side]}: 차렷 → home 이동 후 Space 로 에피소드 시작/저장, R 다시, Q 마침.",
                   stop_grace_s=120.0)
+
+
+def record_video(station: Station, mode: str, output_name: str) -> Launch:
+    """bumsu 11.18: the cameras on the vision PC, saved there as a LeRobot dataset (merged later, macq merge-video)."""
+    if real_vision(station, mode) is None:
+        raise UnitError(f"{station.name}: no vision PC in {mode} mode")
+    cameras = station.cameras
+    if not cameras:
+        raise UnitError("no camera to record")
+    argv = (REMOTE_MACQ, "record-video", "--cameras", ",".join(cameras), "--output-dir", f"outputs/{output_name}")
+    return Launch("record_video", f"영상 녹화 ({station.vision['host']}: {', '.join(cameras)})",
+                  remote_argv(station, argv, _base_env(station)), pty=True, remote=True, stop_grace_s=60.0,
+                  summary="카메라 영상을 영상 PC 에 저장한다. 녹화가 끝나면 마지막 조각을 저장하고 끝난다.")
 
 
 # -- hands (Nova 2 -> RH56F1 over the s2r EtherCAT driver) ------------------------------------------
@@ -476,6 +536,10 @@ GLOVE_TASKS = {"up": "SenseCom 시작 + 장갑 연결", "driver": "장갑 드라
 def quest_task(station: Station, name: str) -> Launch:
     if name not in QUEST_TASKS:
         raise UnitError(f"unknown Quest task {name!r}")
+    if station.vision:  # the Quest is on the vision PC: its adb, forwards and reverse live there
+        return Launch(f"task_quest_{name}", QUEST_TASKS[name],
+                      remote_argv(station, ("bash", "scripts/quest_usb.sh", name), _base_env(station), tty=False),
+                      stop_grace_s=3.0)
     return Launch(f"task_quest_{name}", QUEST_TASKS[name], ("bash", str(ROOT / "scripts" / "quest_usb.sh"), name),
                   _base_env(station), stop_grace_s=3.0)
 

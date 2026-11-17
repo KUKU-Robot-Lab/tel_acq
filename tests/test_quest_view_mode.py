@@ -178,3 +178,12 @@ def test_mirrored_neck_flips_the_picture_only():
     assert _view_mode('m.frameLook("immersive-ar", true, "pip", true).flipX') is True
     assert _view_mode('m.frameLook("immersive-ar", true, "pip").flipX') is False
     assert _view_mode('m.frameLook("immersive-ar", true, "pip", undefined).flipX') is False
+
+
+def test_bind_keeps_localhost_for_the_headset_page():
+    """bumsu 11.18: the headset page comes over adb reverse (127.0.0.1); the console PC uses the LAN address."""
+    assert server.bind_hosts("127.0.0.1") == ["127.0.0.1"]
+    assert server.bind_hosts("192.168.0.40") == ["127.0.0.1", "192.168.0.40"]
+    assert server.bind_hosts("0.0.0.0") == ["0.0.0.0"]
+    args = server.parse_args(["--bind", "192.168.0.40", "--allow", "192.168.0.50"])
+    assert args.bind == "192.168.0.40" and args.allow == ["192.168.0.50"]

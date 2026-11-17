@@ -623,6 +623,34 @@ scripts/nova2.sh down
 
 ---
 
+## 두 PC 구성 (영상 PC 4090)
+
+`configs/stations/arm4090.yaml` 에 `vision:` 절이 있으면 실기 모드에서 Quest 3, 머리 D435i, 손목 D405 두 대를 영상 PC(4090, 192.168.0.40)에서 다룬다. 콘솔과 팔·손·목·장갑·녹화기는 이 PC(5090)에 그대로 있다. 손목 카메라를 녹화기 안에서 함께 읽으면서 생긴 IK 지연(3.0 → 3.9 ms)을 없애려고 나눴다.
+
+```
+4090: Quest 3(USB) · quest-view(D435i, :8787 :65432 :42000 :47126) · record-video(D435i + D405×2)
+5090: 콘솔 · 팔 · 손 · 목 · 장갑 · teleop-record(카메라 없음, --quest-ip 192.168.0.40)
+```
+
+- 콘솔은 4090 의 quest-view, `quest_usb.sh`, `record-video` 를 `ssh -tt` 로 띄운다. 코드는 4090 `~/bumsu/motion_acq_vision` 사본에서 돈다.
+- [정지]는 그 pty 에 Ctrl+C 를 써서 4090 프로그램이 SIGINT 를 받게 한다. ssh 에 SIGINT 를 보내면 연결만 끊긴다.
+- [녹화 시작]은 4090 `record-video` 를 먼저 켜고 녹화기를 띄운다. 녹화기가 끝나면(Q, [정지], [모두 정지], 혼자 녹화) 영상 녹화도 마지막 조각을 저장하고 끝난다.
+- 영상은 4090 `outputs/<녹화 폴더 이름>_video` 에 LeRobot 형식으로 쌓인다. 300 초마다 조각을 저장하며, 저장하는 동안 약 0.25 s 가 빈다.
+- fake 모드는 예전처럼 모두 이 PC 에서 돈다.
+- 처음 한 번: 이 PC 에서 `ssh-copy-id user@192.168.0.40`. `check` 가 영상 PC 항목을 ssh 로 본다.
+
+### 합치기
+
+녹화기는 Quest 시각을 맞추려고 4090 quest-view 에 계속 ping 을 보낸다. 그래서 데이터셋 매 줄에 두 PC 의 시계 차이(`aligned_time_ns − device_time_ns`)가 남는다. `merge-video` 는 이 값으로 줄마다 가장 가까운 영상 프레임을 고른다.
+
+```bash
+rsync -a user@192.168.0.40:bumsu/motion_acq_vision/outputs/arm4090_<ts>_video outputs/
+.venv/bin/macq merge-video outputs/arm4090_<ts> --video outputs/arm4090_<ts>_video   # → outputs/arm4090_<ts>_merged
+.venv/bin/macq check-data outputs/arm4090_<ts>_merged
+```
+
+60 ms 안에 맞는 프레임이 없는 줄은 그 카메라 `healthy=0` 으로 남고, 개수는 끝에 출력된다. 원본 두 폴더는 바꾸지 않는다. `vision:` 절을 지우면 한 PC 구성으로 돌아간다.
+
 ## 원본과 다른 점
 
 | 기능 | 원본 `~/rl_ws/motion_acq` | 이 사본 |
