@@ -480,7 +480,7 @@ def rollout(env, U, cli, out: Path, tag: str, seed: int, ep: int | None) -> tupl
     raw = prev = prev_raw = q_meas_prev = None
     n_clip = torch.zeros(N, device=dev)
     streak, max_streak = torch.zeros(N, device=dev), torch.zeros(N, device=dev)
-    dmax = {k: torch.zeros(N, device=dev) for k in ("raw", "target", "measured", "measured_dv")}
+    dmax = {k: torch.zeros(N, device=dev) for k in ("raw", "target", "measured", "measured_dv", "target_dv")}
     v_prev = torch.zeros(N, 14, device=dev)                                # published target velocity [rad/s]
     v_meas_prev = None
     ens = []                                                              # temporal ensembling: (step, chunk) pairs
@@ -552,6 +552,7 @@ def rollout(env, U, cli, out: Path, tag: str, seed: int, ep: int | None) -> tupl
                     v = torch.max(torch.min(v, v_prev + A.max_acc / FPS), v_prev - A.max_acc / FPS)
                 v = v.clamp(-vstep * FPS, vstep * FPS)
                 dc = torch.max(torch.min(prev + v / FPS, U._hi), U._lo) - prev
+                dmax["target_dv"] = torch.maximum(dmax["target_dv"], (dc * FPS - v_prev).abs().amax(-1))
                 v_prev = dc * FPS
                 hit = ((dc - d).abs() > 1e-7).any(-1)
                 n_clip += hit.float()
@@ -620,7 +621,10 @@ def rollout(env, U, cli, out: Path, tag: str, seed: int, ep: int | None) -> tupl
     for i, r in enumerate(rows):
         r.update({"clip_steps": int(n_clip[i]), "clip_max_streak": int(max_streak[i]), "max_dq_raw_deg": round(float(deg["raw"][i]), 2),
                   "max_dq_target_deg": round(float(deg["target"][i]), 2), "max_dq_measured_deg": round(float(deg["measured"][i]), 2),
-                  "max_dv_measured_deg_s": round(float(deg["measured_dv"][i]), 1)})
+                  "max_dv_measured_deg_s": round(float(deg["measured_dv"][i]), 1),
+                  # 30 Hz arm-joint velocity and acceleration maxima (velocity = step change x 30, accel = velocity change x 30)
+                  "max_vel_measured_deg_s": round(float(deg["measured"][i]) * FPS, 1), "max_acc_measured_deg_s2": round(float(deg["measured_dv"][i]) * FPS, 0),
+                  "max_vel_target_deg_s": round(float(deg["target"][i]) * FPS, 1), "max_acc_target_deg_s2": round(float(deg["target_dv"][i]) * FPS, 0)})
     if recd is not None:
         save_records(out, name, U, rows, recd)
     info = {"name": name, "steps": n_pre + n_run, "max_vel": A.max_vel, "n_action_steps": nas, "temporal_ensemble": A.temporal_ensemble,
