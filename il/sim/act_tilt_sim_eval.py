@@ -550,6 +550,7 @@ def rollout(env, U, cli, out: Path, tag: str, seed: int, ep: int | None) -> tupl
                             **{k: np.stack(v) for k, v in tr.items()})
     for v in vids.values():
         v.close()
+    tin = {sd: torch.cat([U._T_in[sd][:, :3, 3] * 1e3, U._T_in[sd][:, :3, 2]], -1).round(decimals=3).tolist() for sd in "rl"}  # bank grasp
     s = U._stat
     ok = ~U._dropped & ~U._rcv_fell                                       # env rule: in_frac >= 1.0 and neither at the end
     rows = [{"mode": A.mode, "ckpt": tag, "seed": seed, "env": i, "episode": -1 if ep is None else ep,
@@ -557,7 +558,9 @@ def rollout(env, U, cli, out: Path, tag: str, seed: int, ep: int | None) -> tupl
              "beads_total": BEADS, "bead_d_mm": BEAD_D * 1e3, "success": int(bool(ok[i]) and int(s["n_in"][i]) >= BEADS),
              "receiver_upright": int(not bool(U._rcv_fell[i])), "receiver_fell_any": int(bool(U.fell[i])),
              "source_cup_slipped": int(bool(U.slip[i])), "bank_row": int(U._row[i]),
-             "phys_err": int(bool(nan[i])), "attach": A.attach, "src_off": off_str(A.src_off, i), "rcv_off": off_str(A.rcv_off, i)} for i in range(N)]
+             "phys_err": int(bool(nan[i])), "attach": A.attach, "src_off": off_str(A.src_off, i), "rcv_off": off_str(A.rcv_off, i),
+             **{f"tin_{sd}_{k}": v for sd in "rl" for k, v in zip(("x_mm", "y_mm", "z_mm", "ax", "ay", "az"), tin[sd][i])}}
+            for i in range(N)]
     info = {"name": name, "steps": n_pre + n_run, "wall_s": round(time.monotonic() - t0, 1), "gpu_mib": gpu_mib(),
             "start_err_rad_gt005": start_err, "hand_r_q_at_start": [round(x, 2) for x in hand_q], "src_at_start": src0, "state_dim": D, "head_fk_err_mm_deg": fk_err, "head_start_enc_deg": np.degrees(h0).round(2).tolist(),
             "head_act_env0_enc_deg_first_last": np.degrees(np.array(head_act)[[0, -1]]).round(1).tolist() if head_act else [], "n_phys_err": int(nan.sum()), "env0_n_in": rows[0]["n_in_rcv"], "env0_success": rows[0]["success"]}
@@ -605,6 +608,9 @@ def main() -> None:
     out = Path(A.out or Path.home() / f"rl_ws/il_runs/act_tilt_sim/{datetime.now():%Y%m%d_%H%M}_{A.mode}{'_demo' if A.replay else ''}")
     out.mkdir(parents=True, exist_ok=True)
     cli = PolicyClient()                                                  # before the env: the server waits 60 s for us
+    names = cli.hello.get("state_names")
+    if cli.hello["state_dim"] == 16 and names and [str(n) for n in names[14:]] != ["head_pan", "head_tilt"]:
+        raise SystemExit(f"{TAG} 16-dim state names end with {names[14:]}, expected head_pan, head_tilt")
 
     cfg, _ = resolve_task_config("open-rh_r_tilt", "rl_games_cfg_entry_point")
     cfg.scene.num_envs = A.num_envs or (16 if A.mode == "open" else 64)
