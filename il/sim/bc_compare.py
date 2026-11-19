@@ -21,8 +21,9 @@ from tin_fit import good_env, mouths  # noqa: E402
 FPS = 30
 
 
-def load(run_dir: Path, ep: int):
-    f = next(run_dir.glob(f"*_ep{ep}_seed*_trace.npz"), None)
+def load(run_dirs: list, ep: int):
+    """First trace of episode ep in any of the run's dirs (a run split across hosts = several dirs)."""
+    f = next((g for rd in run_dirs for g in Path(rd).glob(f"*_ep{ep}_seed*_trace.npz")), None)
     return np.load(f) if f else None
 
 
@@ -41,7 +42,7 @@ def metrics(d, tin: dict) -> dict:
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("runs", nargs="+", help="name=run_dir (first = the demo replay)")
+    ap.add_argument("runs", nargs="+", help="name=run_dir[,run_dir2] (first = the demo replay)")
     ap.add_argument("--tin", required=True)
     ap.add_argument("--episodes", default="8,28,33,5,25")
     ap.add_argument("--out", required=True)
@@ -50,7 +51,7 @@ def main() -> None:
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
     tin = {k: np.array(v) for k, v in json.loads(Path(a.tin).read_text()).items() if k.startswith("T_in")}
-    runs = [(r.split("=")[0], Path(r.split("=")[1])) for r in a.runs]
+    runs = [(r.split("=")[0], r.split("=")[1].split(",")) for r in a.runs]
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     rows = []
