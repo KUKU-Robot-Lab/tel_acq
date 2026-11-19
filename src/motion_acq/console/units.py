@@ -338,6 +338,9 @@ def record(station: Station, mode: str, side: str, scale: float, *, streams: dic
             "--task", task.strip(), "--num-episodes", str(int(episodes)), "--output-dir", str(output_dir)]
     if cameras:
         argv = [a for a in argv if a != "--skip-cameras"] + ["--cameras", ",".join(cameras)]
+    vision = real_vision(station, mode)
+    if vision is not None:  # bumsu 11.19: the vision PC cuts its video episodes where this recorder does
+        argv += ["--video-control", f"{vision['host']}:{video_control_port(vision)}"]
     if streams:
         for name, port in streams.items():
             argv += ["--sidecar", f"{name}={port}"]
@@ -350,17 +353,24 @@ def record(station: Station, mode: str, side: str, scale: float, *, streams: dic
                   stop_grace_s=120.0)
 
 
+def video_control_port(vision: dict) -> int:
+    """UDP port of record-video on the vision PC for the recorder's start/save/discard (bumsu 11.19)."""
+    return int(vision.get("video_control_port") or 47130)
+
+
 def record_video(station: Station, mode: str, output_name: str) -> Launch:
     """bumsu 11.18: the cameras on the vision PC, saved there as a LeRobot dataset (merged later, macq merge-video)."""
-    if real_vision(station, mode) is None:
+    vision = real_vision(station, mode)
+    if vision is None:
         raise UnitError(f"{station.name}: no vision PC in {mode} mode")
     cameras = station.cameras
     if not cameras:
         raise UnitError("no camera to record")
-    argv = (REMOTE_MACQ, "record-video", "--cameras", ",".join(cameras), "--output-dir", f"outputs/{output_name}")
+    argv = (REMOTE_MACQ, "record-video", "--cameras", ",".join(cameras), "--output-dir", f"outputs/{output_name}",
+            "--control-port", str(video_control_port(vision)))
     return Launch("record_video", f"영상 녹화 ({station.vision['host']}: {', '.join(cameras)})",
                   remote_argv(station, argv, _base_env(station)), pty=True, remote=True, stop_grace_s=60.0,
-                  summary="카메라 영상을 영상 PC 에 저장한다. 녹화가 끝나면 마지막 조각을 저장하고 끝난다.")
+                  summary="카메라 영상을 영상 PC 에 저장한다. 로봇 에피소드를 시작하면 찍고, 저장하면 같이 저장, 버리면 같이 버린다.")
 
 
 # -- hands (Nova 2 -> RH56F1 over the s2r EtherCAT driver) ------------------------------------------

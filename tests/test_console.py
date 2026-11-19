@@ -1072,7 +1072,8 @@ def test_quest_tasks_and_record_video_run_on_the_vision_pc():
     video = units.record_video(SPLIT, "real", "arm4090_20261118_100000_video")
     assert video.remote and not video.moves_robot
     assert _remote_command(video.argv).endswith(".venv/bin/macq record-video --cameras head,right_wrist,left_wrist "
-                                                "--output-dir outputs/arm4090_20261118_100000_video")
+                                                "--output-dir outputs/arm4090_20261118_100000_video "
+                                                "--control-port 47130")
     with pytest.raises(units.UnitError):
         units.record_video(SPLIT, "fake", "x")
     with pytest.raises(units.UnitError):
@@ -1101,6 +1102,8 @@ def test_record_in_split_mode_has_no_cameras_and_starts_record_video(tmp_path, m
     monkeypatch.setattr(console.sup, "running", lambda: ["quest_view"])
     launch = console.build("record")
     assert "--cameras" not in launch.argv and "--skip-cameras" in launch.argv
+    i = launch.argv.index("--video-control")  # 11.19: the vision PC cuts video episodes where the recorder does
+    assert launch.argv[i + 1] == "192.168.0.40:47130"
     started = []
     monkeypatch.setattr(console, "_spawn", lambda l, confirmed=False: started.append(l) or {"ok": True})
     assert console._start_record_video(launch)["ok"]

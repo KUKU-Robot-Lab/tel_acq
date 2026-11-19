@@ -135,6 +135,9 @@ def merge(rec_root: Path, video_root: Path, out: Path, max_skew_s: float = 0.06)
         report["rows"] += len(rows)
         log.info("episode %d: %d rows, offset %.1f ms", ep, len(rows), offset / 1e6)
     out_ds.finalize()
+    if vid_info.get("total_episodes") != report["episodes"]:  # 11.19+: one video episode per recorder episode
+        log.warning("recorder has %d episodes, video %s (older chunked video, or a lost start/save)",
+                    report["episodes"], vid_info.get("total_episodes"))
     update_handumi_metadata(out, {**(rec_info.get("handumi") or {}),
                                   "video_keys": [f"observation.images.{c}" for c in cams],
                                   "merged_video": {"recorder": str(rec_root), "video": str(video_root),

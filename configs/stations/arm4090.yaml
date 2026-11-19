@@ -41,6 +41,7 @@ vision:
   ssh: user@192.168.0.40       # key login from this PC (BatchMode)
   root: ~/bumsu/motion_acq_vision
   console_host: 192.168.0.50   # this PC: may POST /front and /view to quest-view
+  video_control_port: 47130    # UDP: teleop-record -> record-video episode start/save/discard (11.19)
 
 recording:
   device: meta

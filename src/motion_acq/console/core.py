@@ -386,7 +386,7 @@ class Console:
             while self.sup.is_running("record"):
                 time.sleep(1.0)
             if self.sup.stop("record_video"):
-                self.event("info", "녹화가 끝나 영상 녹화도 정지(마지막 조각 저장)")
+                self.event("info", "녹화가 끝나 영상 녹화도 정지")
 
         threading.Thread(target=follow, daemon=True, name="console-record-video").start()
         return {"ok": True}
