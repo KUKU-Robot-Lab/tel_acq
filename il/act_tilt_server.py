@@ -2,12 +2,14 @@
 """ACT tilt inference server for the real-robot bridge (act_tilt_bridge.py starts it; lerobot venv).
 
 Loads the checkpoint the way offline_eval/sim_rollout do, then answers one client on 127.0.0.1:
-request {"image": bytes (480x848x3 RGB uint8), "state": [14 floats], "reset": bool (optional)}
--> reply [14 floats] or {"error": str}. Plain python types only: the client runs another numpy.
+request {"image": bytes (480x848x3 RGB uint8), "state": [N floats], "reset": bool (optional)}
+-> reply [N floats] or {"error": str}. N = the checkpoint's state/action dim (14 arms, or 16 = arms + head_pan, head_tilt).
+The hello carries the dataset's state/action names (train_config.json dataset.root, or --dataset; null if not readable).
+Plain python types only: the client runs another numpy.
 Batched sim eval (il/sim/act_tilt_sim_eval.py) instead asks for whole chunks, one per env, and keeps the queues itself:
-  {"states": bytes (B,14 f32), "images": [B bytes]} or {"states": ..., "episode": e, "frame": k} (recorded head frame k
-  of dataset episode e for every env, needs --dataset) -> {"chunk": bytes (B, n_action_steps, 14 f32)}
-  {"episode_data": e} -> {"state": bytes, "action": bytes, "T": int} (recorded (T,14) f32, needs --dataset)
+  {"states": bytes (B,N f32), "images": [B bytes]} or {"states": ..., "episode": e, "frame": k} (recorded head frame k
+  of dataset episode e for every env, needs --dataset) -> {"chunk": bytes (B, n_action_steps, N f32)}
+  {"episode_data": e} -> {"state": bytes, "action": bytes, "T": int} (recorded (T,N) f32, needs --dataset)
 The authkey comes from the env var ACT_TILT_AUTHKEY (hex), so it does not show in ps.
 
     ACT_TILT_AUTHKEY=$(openssl rand -hex 16) ~/lerobot_il/.venv/bin/python il/act_tilt_server.py \
@@ -17,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import json
 import os
 import threading
 import time
@@ -29,7 +32,8 @@ import torch
 from offline_eval import load_policy
 from sim_rollout import obs_to_tensors
 
-H, W, N = 480, 848, 14
+H, W = 480, 848
+N = 14  # state/action dim; main() sets it from the checkpoint
 ACCEPT_TIMEOUT_S = 60.0
 
 
@@ -43,6 +47,16 @@ def watchdog(ppid: int, connected: threading.Event, t_ready: float) -> None:
             print(f"[act_server] no client in {ACCEPT_TIMEOUT_S:g} s, exiting", flush=True)
             os._exit(1)
         time.sleep(1.0)
+
+
+def feature_names(ckpt: Path, root: str) -> dict:
+    """observation.state / action names from the training dataset meta; null when the dataset is not on this host."""
+    try:
+        root = root or json.loads((ckpt / "train_config.json").read_text())["dataset"]["root"]
+        f = json.loads((Path(root) / "meta/info.json").read_text())["features"]
+        return {"state_names": f["observation.state"]["names"], "action_names": f["action"]["names"]}
+    except (OSError, KeyError, TypeError, ValueError) as e:
+        return {"state_names": None, "action_names": None, "names_error": f"{type(e).__name__}: {e}"}
 
 
 def info(policy, ptype: str, ckpt: Path) -> dict:
@@ -145,7 +159,9 @@ def main() -> None:
         raise SystemExit("needs lerobot >= 0.4 pre/post processors")
     print(f"[act_server] {ptype} loaded in {time.monotonic() - t0:.1f} s from {args.ckpt}", flush=True)
 
-    hello = info(policy, ptype, Path(args.ckpt))
+    global N
+    hello = info(policy, ptype, Path(args.ckpt)) | feature_names(Path(args.ckpt), args.dataset)
+    N = hello["action_dim"]
     hello["n_action_steps"] = int(policy.config.n_action_steps)
     eps = Episodes(args.dataset) if args.dataset else None
     lat, connected = [], threading.Event()

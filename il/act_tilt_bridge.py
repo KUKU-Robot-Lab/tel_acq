@@ -5,6 +5,9 @@ Starts act_tilt_server.py in the lerobot venv, then at 30 Hz: latest head JPEG +
 14 absolute arm targets (l_aj_1..7, r_aj_1..7) clipped to the profile limits and to --max-vel, published to
 /policy_control/joint_target for the pd nodes. Hands are not commanded (pd holds the grasp). The end is
 always an episode stop per arm (abort on error) so pd holds the last setpoint.
+A 16-dim checkpoint (arms + head_pan, head_tilt) also drives the neck: head state from /head/joint_states (URDF rad),
+targets to /head/target_stream (sim2real head_joint_publisher stream mode, encoder deg). When the stream stops the driver
+holds the last goal after 0.5 s (sim2real scripts/head_motion.py STREAM_STALE_S).
 
 Dry run (default): full input + inference loop, publishes nothing, prints a summary each second.
     python3 il/act_tilt_bridge.py --ckpt <run>/checkpoints/050000/pretrained_model
@@ -20,6 +23,7 @@ import os
 import secrets
 import signal
 import subprocess
+import sys
 import threading
 import time
 from multiprocessing.connection import Client
@@ -47,6 +51,11 @@ SUB_STABLE_N, SUB_STABLE_DT = 5, 0.05   # replay_to_pd.py:41
 MEAS_FRESH_S = 0.5                      # replay_to_pd.py:42
 STOP_WAIT_S = 1.0                       # replay_to_pd.py:43
 PROFILE = Path.home() / "rl_ws/robot_control/src/robot_control/profiles/openarm_rh56f1.yaml"
+HEAD = ["head_pan", "head_tilt"]                   # policy names: motion_acq encoder deg in rad (sidecar.py:87-88)
+HEAD_JOINTS = ["head_j_pan", "head_j_tilt"]        # /head/joint_states names (sim2real head_joint_publisher.py:49)
+HEAD_STATE_TOPIC, HEAD_CMD_TOPIC = "/head/joint_states", "/head/target_stream"
+HEAD_URDF_SIGN = np.array([-1.0, 1.0])             # URDF = sign * encoder (sim2real head_fk_chain.py:112-113)
+STATION = HERE.parent / "configs/stations/arm4090.yaml"
 
 
 def load_limits(path: Path) -> tuple[np.ndarray, np.ndarray]:
@@ -80,18 +89,44 @@ def guard(target: np.ndarray, q: np.ndarray, n_vel: int, vel_clipped: bool, max_
     return n_vel
 
 
-def check_hello(h: dict) -> None:
-    f = h.get("input_features", {})
-    if not (set(f) == {"observation.images.head", "observation.state"} and f["observation.images.head"] == [3, H, W]
-            and h.get("state_dim") == 14 and h.get("action_dim") == 14):
-        raise RuntimeError(f"checkpoint does not match act_tilt (head (3,{H},{W}), state/action 14): {h}")
+def check_hello(h: dict) -> int:
+    """State/action dim: 14 (arms) or 16 (arms + head_pan, head_tilt; names must come from the dataset meta)."""
+    f, n = h.get("input_features", {}), h.get("state_dim")
+    ok = (set(f) == {"observation.images.head", "observation.state"} and f["observation.images.head"] == [3, H, W]
+          and n in (14, 16) and h.get("action_dim") == n)
+    want = ([f"{m}.pos" for m in MEAS] + HEAD)[:n] if ok else None
+    for k in ("state_names", "action_names"):   # a 14-dim ckpt trained elsewhere has no names here (as before)
+        ok = ok and (h.get(k) == want or (n == 14 and h.get(k) is None))
+    if not ok:
+        raise RuntimeError(f"checkpoint does not match act_tilt (head (3,{H},{W}), state/action 14 or 16 named "
+                           f"arms + {HEAD}): {h}")
+    return n
 
 
-def check_start_gap(raw0: np.ndarray, meas: np.ndarray, tol: float) -> float:
+def check_start_gap(raw0: np.ndarray, meas: np.ndarray, tol: float, what: str = "rad (--max-start-gap)") -> float:
     gap = float(np.abs(raw0 - meas).max())
     if gap > tol:
-        raise RuntimeError(f"first action is {gap:.3f} rad from the measured pose (--max-start-gap {tol})")
+        raise RuntimeError(f"first action is {gap:.3f} {what} {tol} from the measured pose")
     return gap
+
+
+def head_window(station: Path = STATION) -> tuple[np.ndarray, np.ndarray]:
+    """(lower, upper) rad of [pan, tilt]: the motion_acq head window the demonstrations were recorded in."""
+    sys.path.insert(0, str(HERE.parent / "src"))
+    from motion_acq.head.config import load_head_config
+    c = load_head_config(station, allow_fake_default=False)
+    return np.deg2rad([c.pan_window[0], c.tilt_window[0]]), np.deg2rad([c.pan_window[1], c.tilt_window[1]])
+
+
+def head_from_js(urdf_rad) -> np.ndarray:
+    """/head/joint_states (URDF rad) -> policy head (encoder rad, = motion_acq deg2rad of the same ticks)."""
+    return HEAD_URDF_SIGN * np.asarray(urdf_rad, float)
+
+
+def head_stream_body(seq: int, head_rad: np.ndarray) -> str:
+    """policy head target (encoder rad) -> /head/target_stream JSON, encoder deg (sim2real head_motion.py:187)."""
+    pan, tilt = (round(float(v), 3) for v in np.rad2deg(head_rad))
+    return json.dumps({"seq": int(seq), "pan_deg": pan, "tilt_deg": tilt})
 
 
 # Handshake helpers: minimal copies of replay_to_pd.py:208-243 (not imported, sim2real is not on this path).
@@ -156,6 +191,26 @@ def _self_check() -> None:
                lambda: guard(prev, prev, MAX_VEL_CLIP_FRAMES, True, 0.25, True),
                lambda: check_hello({"input_features": {"observation.images.head": [3, 480, 640],
                                                        "observation.state": [14]}, "state_dim": 14, "action_dim": 14})]
+    names = [f"{m}.pos" for m in MEAS] + HEAD
+    h16 = {"input_features": {"observation.images.head": [3, 480, 848], "observation.state": [16]},
+           "state_dim": 16, "action_dim": 16, "state_names": names, "action_names": names}
+    assert check_hello(h16) == 16
+    refused += [lambda: check_hello(h16 | {"action_names": names[:14] + HEAD[::-1]}),
+                lambda: check_hello(h16 | {"state_names": None}),
+                lambda: check_start_gap(np.array([0.0, 70.0]), np.array([0.0, 58.0]), 10.0, "deg")]   # head, deg
+    # head: policy rad -> stream deg -> driver joint_states (URDF rad = sign * encoder) -> policy rad
+    x = np.deg2rad([-6.6, 57.7])
+    body = json.loads(head_stream_body(3, x))
+    assert body == {"seq": 3, "pan_deg": -6.6, "tilt_deg": 57.7}
+    js = HEAD_URDF_SIGN * np.deg2rad([body["pan_deg"], body["tilt_deg"]])
+    assert js[0] > 0 and np.allclose(head_from_js(js), x)   # encoder pan -6.6 deg is URDF +6.6 deg
+    hlo, hhi = head_window()
+    assert np.allclose(np.rad2deg(hlo), [-22.9, -4.0]) and np.allclose(np.rad2deg(hhi), [17.1, 86.8])
+    hp = np.deg2rad([0.0, 80.0])
+    t, lc, vc = limit_step(np.deg2rad([-40.0, 95.0]), hp, hlo, hhi, np.deg2rad(60.0) * DT)
+    assert lc and vc and np.allclose(np.rad2deg(t), [-2.0, 82.0])        # window, then 2 deg/frame
+    t, lc, vc = limit_step(np.deg2rad([1.0, 81.0]), hp, hlo, hhi, np.deg2rad(60.0) * DT)
+    assert not lc and not vc and np.allclose(np.rad2deg(t), [1.0, 81.0])
     for f in refused:
         try:
             f()
@@ -210,7 +265,7 @@ def call(conn, image: bytes, state: np.ndarray, reset: bool, timeout: float) -> 
     if isinstance(rep, dict):
         raise RuntimeError(f"server: {rep.get('error')}")
     a = np.array(rep, float)
-    if a.shape != (14,) or not np.isfinite(a).all():
+    if a.shape != state.shape or not np.isfinite(a).all():
         raise RuntimeError(f"bad action {rep}")
     return a
 
@@ -237,6 +292,8 @@ def main() -> int:
     ap.add_argument("--max-start-gap", type=float, default=0.10, help="rad, any joint, first action vs measured, (0, 0.3]")
     ap.add_argument("--max-vel", type=float, default=0.5, help="rad/s per joint on the published target, (0, 1.5]")
     ap.add_argument("--max-track-err", type=float, default=0.25, help="rad, abort when max|target - measured| exceeds")
+    ap.add_argument("--max-head-vel", type=float, default=60.0, help="deg/s per head axis (16-dim ckpt), (0, 120]")
+    ap.add_argument("--max-head-start-gap", type=float, default=10.0, help="deg, head first action vs measured, (0, 30]")
     ap.add_argument("--state-topic", default="/pd_state_broadcaster/joint_states", help="or /joint_states")
     ap.add_argument("--lerobot-python", default=str(Path.home() / "lerobot_il/.venv/bin/python"))
     ap.add_argument("--port", type=int, default=6011)
@@ -253,7 +310,8 @@ def main() -> int:
     if not args.ckpt:
         raise SystemExit("--ckpt is required")
     for name, v, top in (("--max-vel", args.max_vel, 1.5), ("--max-start-gap", args.max_start_gap, 0.3),
-                         ("--max-s", args.max_s, 120.0), ("--max-track-err", args.max_track_err, 1.0)):
+                         ("--max-s", args.max_s, 120.0), ("--max-track-err", args.max_track_err, 1.0),
+                         ("--max-head-vel", args.max_head_vel, 120.0), ("--max-head-start-gap", args.max_head_start_gap, 30.0)):
         if not 0 < v <= top:
             raise SystemExit(f"{name} must be in (0, {top:g}], got {v}")
     lo, hi = load_limits(args.profile)
@@ -272,10 +330,11 @@ def main() -> int:
     signal.signal(signal.SIGINT, lambda *_: stop.set())
     signal.signal(signal.SIGTERM, lambda *_: stop.set())
     key = secrets.token_bytes(16).hex()
-    latest = {"q": None, "img": None}   # q: (receipt time, array); img: (receipt time, jpeg bytes, header stamp ns)
+    latest = {"q": None, "img": None, "h": None}   # q, h: (receipt time, array); img: (receipt time, jpeg, stamp ns)
     pd = {s: None for s in SIDES}
     ep_id = episode_id()
-    proc = conn = node = ex = pub = ep_pubs = hello = prev = None
+    proc = conn = node = ex = pub = ep_pubs = hello = prev = head_pub = None
+    n_dim = 14
     rec = {k: [] for k in ("t", "q_meas", "action_raw", "target", "img_age", "state_age", "latency")}
     n_pub, error = 0, None
 
@@ -283,6 +342,10 @@ def main() -> int:
         if latest["q"] is None or latest["img"] is None:
             raise RuntimeError("no state or image yet")
         (tq, q), (ti, jpg, stamp) = latest["q"], latest["img"]
+        if n_dim == 16:                    # head appended; its age counts as the state age (older of the two)
+            if latest["h"] is None:
+                raise RuntimeError(f"no {HEAD_STATE_TOPIC} yet")
+            tq, q = min(tq, latest["h"][0]), np.concatenate([q, latest["h"][1]])
         fresh(tq, ti)
         if stamp and node.get_clock().now().nanoseconds - stamp > MAX_STAMP_AGE_S * 1e9:
             raise RuntimeError(f"camera header.stamp {(node.get_clock().now().nanoseconds - stamp) / 1e9:.3f} s old")
@@ -312,19 +375,21 @@ def main() -> int:
         t1 = time.monotonic()
         while time.monotonic() - t1 < (0.5 if error else STOP_WAIT_S) and any(v != "internal" for v in pd.values()):
             if not error:                     # replay_to_pd.py:410-413: keep the last target until pd holds it
-                send(n_pub, prev, np.zeros(14))
+                send(n_pub, prev[:14], np.zeros(14))
             time.sleep(DT)
         print(f"[bridge] episode {name} -> pd target {pd!r}")
 
     def save():
         log_dir.mkdir(parents=True, exist_ok=True)
-        np.savez(log_dir / "act_tilt_run.npz", **{k: np.array(v) for k, v in rec.items()}, names=np.array(NAMES),
+        np.savez(log_dir / "act_tilt_run.npz", **{k: np.array(v) for k, v in rec.items()},
+                 names=np.array(NAMES + HEAD[: n_dim - 14]),
                  executed=args.execute, hello=json.dumps(hello), error=str(error or ""))
         print(f"[bridge] {len(rec['t'])} steps, {n_pub} published -> {log_dir / 'act_tilt_run.npz'}")
         # summary.json: the one file the s2r console card reads (11.19 s2r:deploy)
         lat = np.array(rec["latency"], dtype=float) * 1000
-        gap = (np.abs(np.array(rec["target"]) - np.array(rec["q_meas"])).max()
-               if rec["target"] and len(rec["target"]) == len(rec["q_meas"]) else None)
+        both = rec["target"] and len(rec["target"]) == len(rec["q_meas"])
+        d = np.abs(np.array(rec["target"]) - np.array(rec["q_meas"])) if both else None
+        gap = d[:, :14].max() if both else None
         summary = {"ckpt": str(args.ckpt), "executed": bool(args.execute), "steps": len(rec["t"]), "published": n_pub,
                    "seconds": round(rec["t"][-1] - rec["t"][0], 2) if len(rec["t"]) > 1 else 0.0,
                    "result": "abort" if error else "ok", "error": str(error or ""),
@@ -334,7 +399,9 @@ def main() -> int:
                    "max_target_minus_measured_rad": None if gap is None else round(float(gap), 4),
                    "max_img_age_s": round(float(max(rec["img_age"])), 3) if rec["img_age"] else None,
                    "max_state_age_s": round(float(max(rec["state_age"])), 3) if rec["state_age"] else None,
-                   "max_vel": args.max_vel}
+                   "max_vel": args.max_vel,
+                   **({"max_head_target_minus_measured_deg": round(float(np.rad2deg(d[:, 14:].max())), 2) if both else None,
+                       "max_head_vel_deg_s": args.max_head_vel} if n_dim == 16 else {})}
         (log_dir / "summary.json").write_text(json.dumps(summary, indent=1), encoding="utf-8")
 
     try:
@@ -344,7 +411,10 @@ def main() -> int:
             raise RuntimeError("no hello from the server")
         hello = conn.recv()
         print(f"[bridge] policy {json.dumps(hello)}")
-        check_hello(hello)
+        n_dim = check_hello(hello)
+        if n_dim == 16:
+            hlo, hhi = head_window()
+            print(f"[bridge] head window deg pan {np.rad2deg([hlo[0], hhi[0]])} tilt {np.rad2deg([hlo[1], hhi[1]])}")
 
         rclpy.init(signal_handler_options=SignalHandlerOptions.NO)
         node = Node("act_tilt_bridge")
@@ -354,17 +424,26 @@ def main() -> int:
             if all(n in d for n in MEAS):
                 latest["q"] = (time.monotonic(), np.array([d[n] for n in MEAS]))
 
+        def on_head(m):
+            d = dict(zip(m.name, m.position))
+            if all(j in d for j in HEAD_JOINTS):
+                latest["h"] = (time.monotonic(), head_from_js([d[j] for j in HEAD_JOINTS]))
+
         def on_image(m):
             latest["img"] = (time.monotonic(), bytes(m.data), m.header.stamp.sec * 1_000_000_000 + m.header.stamp.nanosec)
 
         node.create_subscription(JointState, args.state_topic, on_state, qos_profile_sensor_data)
         node.create_subscription(CompressedImage, CAM_TOPIC, on_image, qos_profile_sensor_data)
+        if n_dim == 16:
+            node.create_subscription(JointState, HEAD_STATE_TOPIC, on_head, qos_profile_sensor_data)
         for s in SIDES:
             node.create_subscription(String, PD_STATUS.format(side=s), lambda m, s=s: pd.update({s: _target_of(m.data)}), 10)
         if args.execute:
             pub = node.create_publisher(JointState, TOPIC, 10)
             latched = QoSProfile(depth=10, reliability=ReliabilityPolicy.RELIABLE, durability=DurabilityPolicy.TRANSIENT_LOCAL)
             ep_pubs = [node.create_publisher(String, EPISODE_TOPIC_SIDE.format(side=s), latched) for s in SIDES]
+            if n_dim == 16:
+                head_pub = node.create_publisher(String, HEAD_CMD_TOPIC, 10)
         ex = SingleThreadedExecutor()
         ex.add_node(node)
         threading.Thread(target=ex.spin, daemon=True).start()
@@ -382,11 +461,13 @@ def main() -> int:
 
             def ready():
                 nm = names()
-                return not missing_pd(nm, SIDES) and pub.get_subscription_count() >= need_subs(nm, SIDES, args.min_subs)
+                return (not missing_pd(nm, SIDES) and pub.get_subscription_count() >= need_subs(nm, SIDES, args.min_subs)
+                        and (head_pub is None or head_pub.get_subscription_count() >= 1))
 
             if not wait_stable(ready, lambda: time.sleep(SUB_STABLE_DT), SUB_STABLE_N, args.sub_timeout):
                 raise RuntimeError(f"pd not subscribed: missing {missing_pd(names(), SIDES)}, "
-                                   f"subs {pub.get_subscription_count()} ({args.sub_timeout:g} s)")
+                                   f"subs {pub.get_subscription_count()}, {HEAD_CMD_TOPIC} subs "
+                                   f"{head_pub and head_pub.get_subscription_count()} ({args.sub_timeout:g} s)")
             print(f"[bridge] {TOPIC} subscribers: {sorted(names())}")
             t_ok = time.monotonic()           # measurement taken during the wait may be old: need a new one
             while time.monotonic() - t_ok < MEAS_FRESH_S and (latest["q"] is None or latest["q"][0] <= t_ok):
@@ -406,19 +487,28 @@ def main() -> int:
             lat = (time.perf_counter() - tc) * 1000
             sa, ia = fresh(tq, ti)            # again after the reply: inference time counts
             if k == 0:
-                print(f"[bridge] start gap {check_start_gap(raw, q, args.max_start_gap):.3f} rad")
+                print(f"[bridge] start gap {check_start_gap(raw[:14], q[:14], args.max_start_gap):.3f} rad")
+                if n_dim == 16:
+                    hg = check_start_gap(np.rad2deg(raw[14:]), np.rad2deg(q[14:]), args.max_head_start_gap,
+                                         "deg (--max-head-start-gap)")
+                    print(f"[bridge] head start gap {hg:.1f} deg")
                 prev = q
-            target, lim_c, vel_c = limit_step(raw, prev, lo, hi, args.max_vel * DT)
-            n_vel = guard(target, q, n_vel, vel_c, args.max_track_err, n_pub > 0)
+            target, lim_c, vel_c = limit_step(raw[:14], prev[:14], lo, hi, args.max_vel * DT)
+            n_vel = guard(target, q[:14], n_vel, vel_c, args.max_track_err, n_pub > 0)
+            if n_dim == 16:   # head: window + speed clip only; the driver clamps again and leaves stream mode on a stall
+                ht, hl, hv = limit_step(raw[14:], prev[14:], hlo, hhi, np.deg2rad(args.max_head_vel) * DT)
+                target, lim_c = np.concatenate([target, ht]), lim_c or hl or hv
             if args.execute:
-                send(k, target, np.zeros(14) if k == 0 else (target - prev) / DT)
+                send(k, target[:14], np.zeros(14) if k == 0 else (target[:14] - prev[:14]) / DT)
+                if head_pub is not None:
+                    head_pub.publish(String(data=head_stream_body(k, target[14:])))
                 n_pub += 1
             prev = target
             for name, v in zip(rec, (time.monotonic() - t_begin, q, raw, target, ia, sa, lat)):
                 rec[name].append(v)
             for name, v in (("lat", lat), ("ia", ia), ("sa", sa)):
                 sec[name].append(v)
-            sec["err"] = max(sec["err"], float(np.abs(target - q).max()))
+            sec["err"] = max(sec["err"], float(np.abs(target[:14] - q[:14]).max()))
             sec["clip"] += lim_c or vel_c
             k += 1
             if k % 30 == 0:
