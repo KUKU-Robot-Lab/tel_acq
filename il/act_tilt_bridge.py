@@ -236,7 +236,8 @@ def launch_server(args, key: str) -> subprocess.Popen:
     env = dict(os.environ, ACT_TILT_AUTHKEY=key)
     # own session: Ctrl+C on the bridge must not kill the server mid-call (that would turn a stop into an abort)
     return subprocess.Popen([args.lerobot_python, str(HERE / "act_tilt_server.py"), "--ckpt", args.ckpt,
-                             "--port", str(args.port)], env=env, start_new_session=True)
+                             "--port", str(args.port), "--temporal-ensemble", str(args.temporal_ensemble)],
+                            env=env, start_new_session=True)
 
 
 def connect(args, key: str, proc: subprocess.Popen, stop: threading.Event):
@@ -300,6 +301,8 @@ def main() -> int:
     ap.add_argument("--max-track-err", type=float, default=0.25, help="rad, abort when max|target - measured| exceeds")
     ap.add_argument("--max-head-vel", type=float, default=60.0, help="deg/s per head axis (16-dim ckpt), (0, 60] (the head driver caps at 60)")
     ap.add_argument("--max-head-start-gap", type=float, default=10.0, help="deg, head first action vs measured, (0, 30]")
+    ap.add_argument("--temporal-ensemble", type=float, default=0.0,
+                    help="ACT temporal ensembling coeff passed to the server (0 = off, e.g. 0.01); smooths chunk-boundary jumps")
     ap.add_argument("--state-topic", default="/pd_state_broadcaster/joint_states", help="or /joint_states")
     ap.add_argument("--lerobot-python", default=str(Path.home() / "lerobot_il/.venv/bin/python"))
     ap.add_argument("--port", type=int, default=6011)
