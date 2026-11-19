@@ -194,11 +194,10 @@ class ActTiltEvalEnv(RhTiltEnv):
             roots[side] = root
         if A.attach:                                                       # open both hands so the fingers do not push the cups
             q = self._pb.rows["joint_pos"][rows].to(dev).clone()            # what the parent just wrote
-            lo = self.robot.data.soft_joint_pos_limits[env_ids][..., 0]
-            for side in "rl":
+            for side in "rl":                                              # RH56F1 hand_open_pose: 0 for all but thumb_1 (kept)
                 hj = [i for i, nm in enumerate(self.robot.data.joint_names) if nm.startswith(f"{side}_hj_") and "thumb_1" not in nm]
-                q[:, hj] = lo[:, hj]
-                self._hand_tgt[side][env_ids, 1:] = lo[:, self._hid[side][1:]]
+                q[:, hj] = 0.0
+                self._hand_tgt[side][env_ids, 1:] = 0.0
             self.robot.write_joint_state_to_sim(q, torch.zeros_like(q), env_ids=env_ids)
             self.robot.set_joint_position_target(q, env_ids=env_ids)
         cr = roots["r"]                                                    # beads: parent layout, xy jittered per env
@@ -392,7 +391,7 @@ def rollout(env, U, cli, out: Path, tag: str, seed: int, ep: int | None) -> tupl
         U.scene["front_cam"].set_world_poses_from_view(o + torch.tensor(FRONT[2], device=dev), o + torch.tensor(FRONT[3], device=dev))
         vids = {"front": Mp4(out / f"{name}_front.mp4", FRONT[0], FRONT[1]), "head": Mp4(out / f"{name}_head.mp4", 848, 480)}
     zero = torch.zeros(N, int(U.cfg.action_space), device=dev)
-    t0, q, tr = time.monotonic(), None, {}
+    t0, q, tr, hand_q, src0 = time.monotonic(), None, {}, [], -1.0
     start_err, nan = {}, torch.zeros(N, dtype=torch.bool, device=dev)
     for k in range(n_pre + n_run):
         j = k - n_pre
@@ -400,6 +399,8 @@ def rollout(env, U, cli, out: Path, tag: str, seed: int, ep: int | None) -> tupl
             e = (U.robot.data.joint_pos[:, U.pidx] - U.q_start).abs().amax(0)
             clip = (U.q_start[0] < U._lo) | (U.q_start[0] > U._hi)
             start_err = {jn[i]: [round(float(e[i]), 3), bool(clip[i])] for i in range(14) if e[i] > 0.05}
+            hand_q = U.robot.data.joint_pos[0, U._hid["r"]].tolist()
+            src0 = float(U._stat["n_src"].mean())
         if j >= 0:
             if A.replay:
                 U.ext = torch.tensor(rec_a[min(j, len(rec_a) - 1)], device=dev).expand(N, 14)
@@ -444,7 +445,7 @@ def rollout(env, U, cli, out: Path, tag: str, seed: int, ep: int | None) -> tupl
              "source_cup_slipped": int(bool(U.slip[i])), "bank_row": int(U._row[i]),
              "phys_err": int(bool(nan[i])), "attach": A.attach, "src_off": off_str(A.src_off, i), "rcv_off": off_str(A.rcv_off, i)} for i in range(N)]
     info = {"name": name, "steps": n_pre + n_run, "wall_s": round(time.monotonic() - t0, 1), "gpu_mib": gpu_mib(),
-            "start_err_rad_gt005": start_err, "n_phys_err": int(nan.sum()), "env0_n_in": rows[0]["n_in_rcv"], "env0_success": rows[0]["success"]}
+            "start_err_rad_gt005": start_err, "hand_r_q_at_start": [round(x, 2) for x in hand_q], "src_at_start": src0, "n_phys_err": int(nan.sum()), "env0_n_in": rows[0]["n_in_rcv"], "env0_success": rows[0]["success"]}
     if ep is not None:
         info["rec_state0_minus_tilt_now"] = np.round(rec_s[0] - np.array(TILT_NOW), 3).tolist()
     print(f"{TAG} {json.dumps(info)} · rcv mean {np.mean([r['n_in_rcv'] for r in rows]):.2f}/{BEADS}", flush=True)
