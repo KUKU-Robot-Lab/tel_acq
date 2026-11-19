@@ -303,6 +303,7 @@ class ActTiltEvalEnv(RhTiltEnv):
         hit = np.array(["/Robot/head_" in str(lb) for lb in m.shape_label])
         fl[hit] &= ~1                                                      # ShapeFlags.VISIBLE = 1 << 0
         m.shape_flags.assign(wp.array(fl, dtype=m.shape_flags.dtype, device=m.shape_flags.device))
+        m.bvh_build_shapes(NewtonManager.get_state_0())                    # the renderer's BVH holds VISIBLE shapes only
         print(f"{TAG} hid {int(hit.sum())} head shapes from the cameras", flush=True)
 
     def paint(self) -> None:
