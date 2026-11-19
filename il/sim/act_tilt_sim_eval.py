@@ -1,0 +1,375 @@
+#!/usr/bin/env python3
+"""ACT tilt policy in the hdgp rh_tilt_r Newton scene (Isaac Lab 3 venv), counting beads poured into the receiver.
+
+The policy runs in its own process (il/act_tilt_server.py, lerobot venv); this script asks it for one action chunk per env
+every n_action_steps (100) policy steps and plays the chunk out at 30 Hz, the way select_action's queue does.
+
+  --mode open    head image = the RECORDED frames of val episode e, state = sim arms. Arms start at the episode's first
+                 recorded state. --replay plays the recorded actions instead (positive control, no policy).
+  --mode closed  head image = sim TiledCamera (Newton Warp renderer, recorded camera pose and K). Arms start at tilt_now.
+
+Scene = open-rh_r_tilt (unchanged, subclassed here): reset puts both cups in the fingers from a random bank row (rcg04)
+and the source cup full of beads, the arms move (min-jerk MOVE_S, then SETTLE_S hold) to the start pose, then the
+external 14-dim targets go into _q_cmd every 60 Hz tick (zero-order hold over the 2 ticks of a 30 Hz step), through the
+env's delay line, hand targets and PD.
+
+    PYTHONPATH=$HOME/rl_ws/hdgp/source/openarm ~/rl_ws/IsaacLab3/.venv/bin/python il/sim/act_tilt_sim_eval.py \
+        --mode open --ckpt <run>/checkpoints/050000/pretrained_model [--replay] [--num_envs 16] [--episodes 8,28,33]
+    ... --mode closed --ckpt <...> --num_envs 64 --seeds 0-4
+"""
+from __future__ import annotations
+
+import argparse
+import csv
+import hashlib
+import json
+import math
+import os
+import subprocess
+import sys
+import time
+from datetime import datetime
+from multiprocessing.connection import Client
+from pathlib import Path
+
+import numpy as np
+
+HERE = Path(__file__).resolve().parent
+HDGP = Path.home() / "rl_ws/hdgp"
+sys.path.insert(0, str(HDGP / "scripts/reinforcement_learning/rl_games"))
+import sim_app  # noqa: E402
+
+ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+ap.add_argument("--mode", choices=["open", "closed"], required=True)
+ap.add_argument("--ckpt", required=True, help=".../checkpoints/<step>/pretrained_model (also loaded with --replay)")
+ap.add_argument("--replay", action="store_true", help="open mode: recorded actions instead of the policy")
+ap.add_argument("--dataset", default=str(Path.home() / "rl_ws/il_data/tilt_35seg_1119"))
+ap.add_argument("--episodes", default="8,28,33", help="open mode val episodes")
+ap.add_argument("--num_envs", type=int, default=0, help="0 = 16 open / 64 closed")
+ap.add_argument("--seeds", default="0", help="'0-4' or '0,3'")
+ap.add_argument("--closed_s", type=float, default=40.0)
+ap.add_argument("--hold_s", type=float, default=2.0, help="open mode: hold the last target after the recording ends")
+ap.add_argument("--max_s", type=float, default=0.0, help="smoke: cap the policy part at this many seconds (0 = full)")
+ap.add_argument("--bead_jitter_mm", type=float, default=1.5, help="per-env xy jitter of each bead's start (min gap stays > 11 mm)")
+ap.add_argument("--headcam", default=str(HERE / "headcam_median_tilt58.json"))
+ap.add_argument("--cam_pose", default="static_dpan-2_dtilt-14")
+ap.add_argument("--video", type=int, default=1, help="mp4 of env 0: front view + head camera")
+ap.add_argument("--out", default="")
+ap.add_argument("--port", type=int, default=6071)
+ap.add_argument("--lerobot_py", default=next((p for p in (Path.home() / "rl_ws/venvs/lerobot_il/bin/python",
+                                                           Path.home() / "lerobot_il/.venv/bin/python") if p.exists()), ""))
+sim_app.add_app_args(ap)
+ap.set_defaults(headless=True)
+A, _ = ap.parse_known_args()
+sys.argv = [sys.argv[0]]
+app_launcher = sim_app.start_app(A, [])
+
+import gymnasium as gym  # noqa: E402
+import torch  # noqa: E402
+
+import isaaclab.sim as sim_utils  # noqa: E402
+import openarm.agnostic.tasks  # noqa: E402,F401
+import openarm.agnostic.tasks.rh_tilt_r.config  # noqa: E402,F401
+from isaaclab.assets import AssetBaseCfg  # noqa: E402
+from isaaclab.sensors import TiledCameraCfg  # noqa: E402
+from isaaclab_newton.renderers import NewtonWarpRendererCfg  # noqa: E402
+from isaaclab_tasks.utils import resolve_task_config  # noqa: E402
+from openarm.agnostic.modules.simcompat.mathx import quat_apply  # noqa: E402
+from openarm.agnostic.tasks.rh_tilt_r.rh_tilt_env import RhTiltEnv, _minjerk  # noqa: E402
+
+TAG = "[act_sim]"
+FPS = 30
+BEAD_D, BEADS = 0.008, 20                       # tilt_lab: 8 mm x 20 is closer to the real robot than 12 mm x 40
+MOVE_S, SETTLE_S = 2.0, 1.0                     # bank pose -> start pose (min-jerk), then hold
+# sim2real config rh56f1_pour_start.yaml = start of the bank's tilt trajectory. Policy order: left 7 then right 7.
+TILT_NOW = [0.5879, -0.4043, -0.0718, 1.7017, -0.0581, -0.2657, -0.5506,
+            -0.5814, 0.2908, -0.0098, 1.6084, 0.1172, 0.1432, 0.6816]
+# openarm_{left,right}_jointK (dataset) = sim {l,r}_aj_K, same sign (env ARM table; checked on the start states below)
+XYZW = float(tuple(AssetBaseCfg.InitialStateCfg().rot)[3]) == 1.0
+FRONT = (640, 480, (1.35, 0.0, 0.95), (0.30, 0.0, 0.30))   # w, h, eye, target (env-local), as the arm4090 sim_server
+
+
+def _quat(R: np.ndarray) -> tuple:
+    w = math.sqrt(max(0.0, 1 + R[0, 0] + R[1, 1] + R[2, 2])) / 2
+    x = math.copysign(math.sqrt(max(0.0, 1 + R[0, 0] - R[1, 1] - R[2, 2])) / 2, R[2, 1] - R[1, 2])
+    y = math.copysign(math.sqrt(max(0.0, 1 - R[0, 0] + R[1, 1] - R[2, 2])) / 2, R[0, 2] - R[2, 0])
+    z = math.copysign(math.sqrt(max(0.0, 1 - R[0, 0] - R[1, 1] + R[2, 2])) / 2, R[1, 0] - R[0, 1])
+    n = math.sqrt(w * w + x * x + y * y + z * z)
+    return (x / n, y / n, z / n, w / n) if XYZW else (w / n, x / n, y / n, z / n)
+
+
+def head_cam_cfg() -> TiledCameraCfg:
+    hc = json.loads(Path(A.headcam).read_text())
+    T = np.array(hc["poses"][A.cam_pose]["T_base_cam"])        # opencv optical in env-local (= robot base)
+    w, h = int(hc["width"]), int(hc["height"])
+    return TiledCameraCfg(
+        prim_path="/World/envs/env_.*/HeadCam", update_period=0.0, width=w, height=h, data_types=["rgb"],
+        spawn=sim_utils.PinholeCameraCfg.from_intrinsic_matrix(intrinsic_matrix=list(hc["K"]), width=w, height=h,
+                                                               clipping_range=(0.01, 10.0)),
+        offset=TiledCameraCfg.OffsetCfg(pos=tuple(float(v) for v in T[:3, 3]), rot=_quat(T[:3, :3]), convention="ros"),
+        renderer_cfg=NewtonWarpRendererCfg())
+
+
+class ActTiltEvalEnv(RhTiltEnv):
+    """rh_tilt_r with external absolute arm targets and no early termination (the script decides the episode length)."""
+
+    def _declare_lab3_scene(self, cfg) -> None:
+        super()._declare_lab3_scene(cfg)
+        if A.mode == "closed" or A.video:              # sensors must be in the cfg before the scene is built
+            cfg.scene.head_cam = head_cam_cfg()
+        if A.video:
+            cfg.scene.front_cam = TiledCameraCfg(
+                prim_path="/World/envs/env_.*/FrontCam", update_period=0.0, width=FRONT[0], height=FRONT[1], data_types=["rgb"],
+                spawn=sim_utils.PinholeCameraCfg(focal_length=18.0, horizontal_aperture=20.955, clipping_range=(0.01, 10.0)),
+                renderer_cfg=NewtonWarpRendererCfg())
+
+    def __init__(self, cfg, render_mode=None, **kw):
+        super().__init__(cfg, render_mode, **kw)
+        N, dev = self.num_envs, self.device
+        self.pidx = torch.cat([self._jid["l"], self._jid["r"]])           # policy order
+        self._lo, self._hi = torch.cat([self._lo_l, self._lo_r]), torch.cat([self._hi_l, self._hi_r])
+        self.q_start = torch.zeros(N, 14, device=dev)
+        self.ext = None                                                    # (N,14) target from the client, None = start pose
+        self.slip = torch.zeros(N, dtype=torch.bool, device=dev)
+        self.fell = torch.zeros(N, dtype=torch.bool, device=dev)
+
+    def _teach_at(self, side: str, s: torch.Tensor) -> torch.Tensor:
+        if not hasattr(self, "q_start"):
+            return super()._teach_at(side, s)
+        q0 = torch.cat([self._q0["l"], self._q0["r"]], -1)
+        q = self.ext if self.ext is not None else q0 + (self.q_start - q0) * _minjerk(s / MOVE_S).unsqueeze(-1)
+        q = torch.max(torch.min(q, self._hi), self._lo)
+        return q[:, 7:] if side == "r" else q[:, :7]
+
+    def _get_dones(self):
+        super()._get_dones()                                               # bead stats, drop / receiver-fall flags
+        self.slip |= self._dropped
+        self.fell |= self._rcv_fell
+        z = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
+        return z, z
+
+    def _reset_idx(self, env_ids) -> None:
+        super()._reset_idx(env_ids)
+        if not hasattr(self, "q_start"):
+            return
+        env_ids = self.robot._ALL_INDICES if env_ids is None else env_ids
+        self._t_stop[env_ids] = 1e9
+        self.ext = None
+        self.slip[env_ids] = False
+        self.fell[env_ids] = False
+        if A.bead_jitter_mm > 0:                                           # same layout as the parent, xy jittered per env
+            n, K, dev = len(env_ids), int(self.cfg.n_beads), self.device
+            cr = self._pb.rows["cup_r_root"][self._row[env_ids]].to(dev)
+            loc = self._bead_off.unsqueeze(0).expand(n, K, 3).clone()
+            loc[..., :2] += (torch.rand(n, K, 2, device=dev) * 2 - 1) * A.bead_jitter_mm * 1e-3
+            off = quat_apply(cr[:, 3:7].unsqueeze(1).expand(n, K, 4).reshape(-1, 4), loc.reshape(-1, 3)).reshape(n, K, 3)
+            bs = torch.zeros(n, K, 13, device=dev)
+            bs[..., :3] = (cr[:, :3] + self.scene.env_origins[env_ids]).unsqueeze(1) + off
+            bs[..., 3] = 1.0
+            self.pbeads.write_object_state_to_sim(bs, env_ids=env_ids)
+
+
+class PolicyClient:
+    """Starts act_tilt_server.py (lerobot venv) and asks it for chunks / recorded episodes."""
+
+    def __init__(self):
+        key = os.urandom(16)
+        self.proc = subprocess.Popen([A.lerobot_py, str(HERE.parent / "act_tilt_server.py"), "--ckpt", A.ckpt,
+                                      "--port", str(A.port), "--dataset", A.dataset],
+                                     env=dict(os.environ, ACT_TILT_AUTHKEY=key.hex()))
+        t0 = time.monotonic()
+        while True:
+            if self.proc.poll() is not None:
+                raise SystemExit(f"{TAG} policy server exited ({self.proc.returncode})")
+            try:
+                self.conn = Client(("127.0.0.1", A.port), authkey=key)
+                break
+            except ConnectionRefusedError:
+                if time.monotonic() - t0 > 300:
+                    raise SystemExit(f"{TAG} policy server not up in 300 s")
+                time.sleep(1.0)
+        self.hello = self.conn.recv()
+        print(f"{TAG} policy {self.hello}", flush=True)
+
+    def call(self, req: dict) -> dict:
+        self.conn.send(req)
+        rep = self.conn.recv()
+        if "error" in rep:
+            raise RuntimeError(f"{TAG} policy server: {rep['error']}")
+        return rep
+
+    def episode(self, ep: int) -> tuple[np.ndarray, np.ndarray]:
+        r = self.call({"episode_data": ep})
+        return tuple(np.frombuffer(r[k], dtype=np.float32).reshape(r["T"], 14) for k in ("state", "action"))
+
+    def chunk(self, states: np.ndarray, **src) -> np.ndarray:
+        r = self.call({"states": states.astype(np.float32).tobytes(), **src})
+        return np.frombuffer(r["chunk"], dtype=np.float32).reshape(len(states), -1, 14)
+
+    def close(self) -> None:
+        self.conn.close()
+        self.proc.wait(timeout=60)
+
+
+class Mp4:
+    def __init__(self, path: Path, w: int, h: int):
+        self.p = subprocess.Popen([A.lerobot_py, str(HERE / "mp4_pipe.py"), str(path), str(w), str(h), str(FPS)],
+                                  stdin=subprocess.PIPE)
+
+    def add(self, rgb: torch.Tensor) -> None:
+        self.p.stdin.write(rgb[..., :3].contiguous().to(torch.uint8).cpu().numpy().tobytes())
+
+    def close(self) -> None:
+        self.p.stdin.close()
+        if self.p.wait() != 0:
+            raise RuntimeError(f"{TAG} mp4_pipe failed")
+
+
+def gpu_mib() -> int:
+    o = subprocess.run(["nvidia-smi", "--query-gpu=memory.used", "--format=csv,noheader,nounits"], capture_output=True, text=True)
+    return int(o.stdout.split()[0]) if o.returncode == 0 else -1
+
+
+def rollout(env, U, cli, out: Path, tag: str, seed: int, ep: int | None) -> tuple[list[dict], dict]:
+    N, dev = U.num_envs, U.device
+    rec_s = rec_a = None
+    if ep is not None:
+        rec_s, rec_a = cli.episode(ep)
+    env.reset(seed=seed * 1000 + (ep or 0))
+    U.q_start[:] = torch.tensor(rec_s[0] if ep is not None else TILT_NOW, device=dev)
+    n_pre = round((MOVE_S + SETTLE_S) * FPS)
+    n_run = len(rec_s) + round(A.hold_s * FPS) if ep is not None else round(A.closed_s * FPS)
+    if A.max_s > 0:
+        n_run = min(n_run, round(A.max_s * FPS))
+    nas = int(cli.hello["n_action_steps"])
+    name = f"{A.mode}_{tag}_" + (f"ep{ep}_" if ep is not None else "") + f"seed{seed}_env0"
+    vids = {}
+    if A.video:
+        o = U.scene.env_origins
+        U.scene["front_cam"].set_world_poses_from_view(o + torch.tensor(FRONT[2], device=dev), o + torch.tensor(FRONT[3], device=dev))
+        vids = {"front": Mp4(out / f"{name}_front.mp4", FRONT[0], FRONT[1]), "head": Mp4(out / f"{name}_head.mp4", 848, 480)}
+    zero = torch.zeros(N, int(U.cfg.action_space), device=dev)
+    t0, q = time.monotonic(), None
+    start_err = 0.0
+    for k in range(n_pre + n_run):
+        j = k - n_pre
+        if j == 0:
+            start_err = float((U.robot.data.joint_pos[:, U.pidx] - U.q_start).abs().max())
+        if j >= 0:
+            if A.replay:
+                U.ext = torch.tensor(rec_a[min(j, len(rec_a) - 1)], device=dev).expand(N, 14)
+            elif ep is None or j < len(rec_s):                            # open: hold the last target after the recording
+                if j % nas == 0:
+                    st = U.robot.data.joint_pos[:, U.pidx].float().cpu().numpy()
+                    if ep is not None:
+                        src = {"episode": ep, "frame": j}
+                    else:
+                        im = U.scene["head_cam"].data.output["rgb"][..., :3].contiguous().to(torch.uint8).cpu().numpy()
+                        src = {"images": [x.tobytes() for x in im]}
+                    q = torch.from_numpy(cli.chunk(st, **src).copy()).to(dev)
+                U.ext = q[:, j % nas]
+        env.step(zero)
+        for cam, v in vids.items():
+            v.add(U.scene[f"{cam}_cam"].data.output["rgb"][0])
+        if k % 300 == 0:
+            s = U._stat
+            print(f"{TAG} {name} step {k}/{n_pre + n_run} {time.monotonic() - t0:.0f} s · rcv {float(s['n_in'].mean()):.1f} "
+                  f"src {float(s['n_src'].mean()):.1f} lost {float(s['n_lost'].mean()):.1f}", flush=True)
+    for v in vids.values():
+        v.close()
+    s = U._stat
+    ok = ~U._dropped & ~U._rcv_fell                                       # env rule: in_frac >= 1.0 and neither at the end
+    rows = [{"mode": A.mode, "ckpt": tag, "seed": seed, "env": i, "episode": -1 if ep is None else ep,
+             "n_in_rcv": int(s["n_in"][i]), "n_in_src": int(s["n_src"][i]), "n_lost": int(s["n_lost"][i]),
+             "beads_total": BEADS, "bead_d_mm": BEAD_D * 1e3, "success": int(bool(ok[i]) and int(s["n_in"][i]) >= BEADS),
+             "receiver_upright": int(not bool(U._rcv_fell[i])), "receiver_fell_any": int(bool(U.fell[i])),
+             "source_cup_slipped": int(bool(U.slip[i])), "bank_row": int(U._row[i])} for i in range(N)]
+    info = {"name": name, "steps": n_pre + n_run, "wall_s": round(time.monotonic() - t0, 1), "gpu_mib": gpu_mib(),
+            "start_err_rad": round(start_err, 4), "env0_n_in": rows[0]["n_in_rcv"], "env0_success": rows[0]["success"]}
+    if ep is not None:
+        info["rec_state0_minus_tilt_now"] = np.round(rec_s[0] - np.array(TILT_NOW), 3).tolist()
+    print(f"{TAG} {json.dumps(info)} · rcv mean {np.mean([r['n_in_rcv'] for r in rows]):.2f}/{BEADS}", flush=True)
+    return rows, info
+
+
+def summarize(rows: list[dict]) -> dict:
+    def stats(rs):
+        x = np.array([r["n_in_rcv"] for r in rs], float)
+        return {"n": len(rs), "rcv_mean": round(x.mean(), 3), "rcv_std_env": round(x.std(), 3),
+                "success": round(np.mean([r["success"] for r in rs]), 3), "lost_mean": round(np.mean([r["n_lost"] for r in rs]), 3),
+                "src_mean": round(np.mean([r["n_in_src"] for r in rs]), 3)}
+    out = {"all": stats(rows)}
+    for key in ("seed", "episode"):
+        g = {v: stats([r for r in rows if r[key] == v]) for v in sorted({r[key] for r in rows})}
+        out[f"by_{key}"] = g
+        m = [v["rcv_mean"] for v in g.values()]
+        out[f"{key}_spread_rcv"] = [min(m), max(m)]
+    return out
+
+
+def md5(p: Path) -> str:
+    h = hashlib.md5()
+    with open(p, "rb") as f:
+        for b in iter(lambda: f.read(1 << 20), b""):
+            h.update(b)
+    return h.hexdigest()
+
+
+def main() -> None:
+    if A.replay and A.mode != "open":
+        raise SystemExit("--replay is an open-mode baseline")
+    seeds = (list(range(int(A.seeds.split("-")[0]), int(A.seeds.split("-")[1]) + 1)) if "-" in A.seeds
+             else [int(s) for s in A.seeds.split(",")])
+    eps = [int(e) for e in A.episodes.split(",")] if A.mode == "open" else [None]
+    tag = "demo" if A.replay else Path(A.ckpt).parent.name
+    out = Path(A.out or Path.home() / f"rl_ws/il_runs/act_tilt_sim/{datetime.now():%Y%m%d_%H%M}_{A.mode}" + ("_demo" if A.replay else ""))
+    out.mkdir(parents=True, exist_ok=True)
+    cli = PolicyClient()                                                  # before the env: the server waits 60 s for us
+
+    cfg, _ = resolve_task_config("open-rh_r_tilt", "rl_games_cfg_entry_point")
+    cfg.scene.num_envs = A.num_envs or (16 if A.mode == "open" else 64)
+    cfg.ctrl_ticks = 2                                                    # env step = 30 Hz policy step = 2 x 60 Hz ticks
+    cfg.bead_d, cfg.n_beads = BEAD_D, BEADS
+    cfg.episode_length_s = 1e4
+    sim_app.start_physics(app_launcher, cfg)
+    gym.register(id="act_tilt_sim_eval", entry_point=ActTiltEvalEnv, disable_env_checker=True)
+    env = gym.make("act_tilt_sim_eval", cfg=cfg)
+    U = env.unwrapped
+    jn = list(U.robot.data.joint_names)
+    print(f"{TAG} policy joints -> sim {[jn[i] for i in U.pidx.tolist()]} · step_dt {U.step_dt:.4f} · envs {U.num_envs}", flush=True)
+    if abs(float(U.step_dt) - 1.0 / FPS) > 1e-6:
+        raise SystemExit(f"{TAG} env step {U.step_dt} != 1/{FPS}")
+
+    rows, infos, t0 = [], [], time.monotonic()
+    for seed in seeds:
+        for ep in eps:
+            r, i = rollout(env, U, cli, out, tag, seed, ep)
+            rows += r
+            infos.append(i)
+            with open(out / "envs.csv", "w", newline="") as f:          # rewritten each rollout: partial runs keep data
+                w = csv.DictWriter(f, fieldnames=list(rows[0]))
+                w.writeheader()
+                w.writerows(rows)
+    hdgp_head = subprocess.run(["git", "-C", str(HDGP), "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+    ck = Path(A.ckpt)
+    summary = {
+        "mode": A.mode, "replay_demo": A.replay, "result": summarize(rows), "rollouts": infos,
+        "conditions": {"ckpt": str(ck), "ckpt_md5": md5(ck / "model.safetensors"), "ckpt_step": ck.parent.name,
+                       "bead_d_m": BEAD_D, "beads": BEADS, "bead_jitter_mm": A.bead_jitter_mm, "num_envs": U.num_envs,
+                       "seeds": seeds, "episodes": eps, "hdgp_head": hdgp_head, "task": "open-rh_r_tilt (subclass)",
+                       "src_usd": cfg.src_usd, "rcv_usd": cfg.rcv_usd, "bank": cfg.tilt_bank_path,
+                       "camera": {"file": A.headcam, "pose": A.cam_pose, "renderer": "NewtonWarpRenderer"},
+                       "start": "recorded state[0]" if A.mode == "open" else "tilt_now", "move_s": MOVE_S, "settle_s": SETTLE_S,
+                       "hold_s": A.hold_s, "closed_s": A.closed_s, "max_s": A.max_s, "policy_hz": FPS,
+                       "n_action_steps": cli.hello["n_action_steps"], "physics": "Newton (Isaac Lab 3)",
+                       "success_rule": "n_in_rcv == beads and not dropped and receiver not fallen at the end (env success_in_frac 1.0)"},
+        "wall_s": round(time.monotonic() - t0, 1), "gpu_mib_max": max(i["gpu_mib"] for i in infos)}
+    (out / "summary.json").write_text(json.dumps(summary, indent=1))
+    print(f"{TAG} {json.dumps(summary['result']['all'])} · {out}", flush=True)
+    cli.close()
+    env.close()
+
+
+if __name__ == "__main__":
+    main()
+    app_launcher.close()
