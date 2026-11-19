@@ -7,11 +7,14 @@ Sim pixels use the static head camera (K, T_base_cam of --cam_pose); real pixels
 """
 import argparse
 import json
+import sys
 from pathlib import Path
 
 import numpy as np
 
 HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+from head_geom import head_fk, head_mount  # noqa: E402
 
 
 def project(p: np.ndarray, K: np.ndarray, T: np.ndarray) -> np.ndarray:
@@ -21,7 +24,6 @@ def project(p: np.ndarray, K: np.ndarray, T: np.ndarray) -> np.ndarray:
 
 
 def real_pixels(ep: int, k: int, root: str) -> dict:
-    import sys
     sys.path.insert(0, str(HERE.parent))
     from act_tilt_server import Episodes
     a = (Episodes(root).frame(ep, k).permute(1, 2, 0).numpy() * 255).astype(int)
@@ -46,9 +48,14 @@ def main() -> None:
     ap.add_argument("--dataset", default=str(Path.home() / "rl_ws/il_data/tilt_35seg_1119"))
     ap.add_argument("--headcam", default=str(HERE / "headcam_median_tilt58.json"))
     ap.add_argument("--cam_pose", default="static_dpan-2_dtilt-14")
+    ap.add_argument("--head", default="", help="pan,tilt encoder deg: camera on the head link at this neck pose instead of the static pose")
     a = ap.parse_args()
     hc = json.loads(Path(a.headcam).read_text())
     K, T = np.array(hc["K"]).reshape(3, 3), np.array(hc["poses"][a.cam_pose]["T_base_cam"])
+    if a.head:
+        pan, tilt = (float(x) for x in a.head.split(","))
+        T = head_fk(pan, tilt) @ head_mount(a.headcam, a.cam_pose)[0]
+        print(f"camera at neck enc pan {pan} tilt {tilt} deg")
     for f in a.trace:
         d = np.load(f)
         n0 = int(d["n_pre"]) - 1                                             # last settle step

@@ -38,6 +38,7 @@ HERE = Path(__file__).resolve().parent
 HDGP = Path.home() / "rl_ws/hdgp"
 sys.path.insert(0, str(HDGP / "scripts/reinforcement_learning/rl_games"))
 import sim_app  # noqa: E402
+from head_geom import head_fk, head_mount  # noqa: E402
 
 ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
 ap.add_argument("--mode", choices=["open", "closed"], required=True)
@@ -102,24 +103,6 @@ HEAD_RATE = math.radians(60.0)                          # rad/s
 HEAD_MEDIAN = np.radians([-6.7, 59.0])                  # recorded median (encoder) = 16-dim closed-loop start
 
 
-def enc_deg(tick: int) -> float:
-    return tick * 360.0 / 4095.0 - 180.0
-
-
-def head_fk(pan_enc: float, tilt_enc: float) -> np.ndarray:
-    """body_link -> head_camera link (urdf openarm_rh56f1_bi_v2_rl head_j_mount / head_j_pan (axis -z) / head_j_tilt (axis y))."""
-    def tr(x, y, z):
-        T = np.eye(4)
-        T[:3, 3] = (x, y, z)
-        return T
-
-    def rot(axis, a):
-        T, (c, s_) = np.eye(4), (math.cos(a), math.sin(a))
-        i, j = {"z": (0, 1), "y": (2, 0)}[axis]
-        T[i, i], T[i, j], T[j, i], T[j, j] = c, -s_, s_, c
-        return T
-    pu, tu = -math.radians(pan_enc), math.radians(tilt_enc)
-    return tr(0, 0, 0.75) @ tr(0.0225, 0.000034, 0.035603) @ rot("z", -pu) @ tr(0, -0.01158, 0.0304) @ rot("y", tu)
 # sRGB medians of the real head frames (val/train eps 8-33, frame 0, color masks); holders, hands, table are one black
 COLORS = {"/Object/": (43, 128, 181), "/RcvCup/": (213, 67, 16), "/Holder": (42, 45, 50), "/HCup": (42, 45, 50),
           "/Table": (42, 45, 50), "_hl_": (42, 45, 50), "/Robot/": (244, 243, 246), "/World/ground": (120, 118, 118)}
@@ -135,19 +118,6 @@ def _quat(R: np.ndarray) -> tuple:
     return (x / n, y / n, z / n, w / n) if XYZW else (w / n, x / n, y / n, z / n)
 
 
-def head_mount() -> tuple[np.ndarray, list]:
-    """T_headlink_cam from the measured static_home camera and its head ticks; check vs the derived camera pose."""
-    hc = json.loads(Path(A.headcam).read_text())
-    hp = hc["poses"]["static_home"]["head_pose"]
-    p0, t0 = enc_deg(hp["pan_tick"]), enc_deg(hp["tilt_tick"])
-    T = np.linalg.inv(head_fk(p0, t0)) @ np.array(hc["poses"]["static_home"]["T_base_cam"])
-    Tc = np.array(hc["poses"][A.cam_pose]["T_base_cam"])
-    Tm = head_fk(p0 - 2.0, t0 - 14.0) @ T                                 # static_dpan-2_dtilt-14
-    err = [round(float(np.linalg.norm(Tm[:3, 3] - Tc[:3, 3]) * 1e3), 1),
-           round(math.degrees(math.acos(np.clip((np.trace(Tm[:3, :3].T @ Tc[:3, :3]) - 1) / 2, -1, 1))), 2)]
-    return T, [round(p0 - 2.0, 2), round(t0 - 14.0, 2)] + err
-
-
 def head_cam_cfg() -> TiledCameraCfg:
     hc = json.loads(Path(A.headcam).read_text())
     T = np.array(hc["poses"][A.cam_pose]["T_base_cam"])        # opencv optical in env-local (= robot base)
@@ -160,7 +130,7 @@ def head_cam_cfg() -> TiledCameraCfg:
         renderer_cfg=NewtonWarpRendererCfg())
 
 
-MOUNT_T, MOUNT_INFO = head_mount()                       # [pan_enc, tilt_enc] of the static camera, [mm, deg] check
+MOUNT_T, MOUNT_INFO = head_mount(A.headcam, A.cam_pose)                       # [pan_enc, tilt_enc] of the static camera, [mm, deg] check
 print(f"{TAG} head mount: static camera = head at enc pan/tilt {MOUNT_INFO[:2]} deg; FK vs derived pose {MOUNT_INFO[2]} mm "
       f"{MOUNT_INFO[3]} deg", flush=True)
 
