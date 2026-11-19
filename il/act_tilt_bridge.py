@@ -1,0 +1,443 @@
+#!/usr/bin/env python3
+"""Run the ACT tilt policy on the real robot (system python3 + rclpy; 5090).
+
+Starts act_tilt_server.py in the lerobot venv, then at 30 Hz: latest head JPEG + arm joints -> policy ->
+14 absolute arm targets (l_aj_1..7, r_aj_1..7) clipped to the profile limits and to --max-vel, published to
+/policy_control/joint_target for the pd nodes. Hands are not commanded (pd holds the grasp). The end is
+always an episode stop per arm (abort on error) so pd holds the last setpoint.
+
+Dry run (default): full input + inference loop, publishes nothing, prints a summary each second.
+    python3 il/act_tilt_bridge.py --ckpt <run>/checkpoints/050000/pretrained_model
+Real robot (user approval each time):
+    python3 il/act_tilt_bridge.py --ckpt <run>/checkpoints/050000/pretrained_model --execute
+Self-check of the pure logic: python3 il/act_tilt_bridge.py --self-check
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import secrets
+import signal
+import subprocess
+import threading
+import time
+from multiprocessing.connection import Client
+from pathlib import Path
+
+import numpy as np
+
+HERE = Path(__file__).resolve().parent
+NAMES = [f"{s}_aj_{i}" for s in ("l", "r") for i in range(1, 8)]                     # published, canonical
+MEAS = [f"openarm_{s}_joint{i}" for s in ("left", "right") for i in range(1, 8)]     # policy state/action order
+SIDES = ["left", "right"]
+TOPIC = "/policy_control/joint_target"
+EPISODE_TOPIC_SIDE = "/policy_control/{side}/episode"
+PD_STATUS = "/policy_control/status/pd_{side}"
+PD_NODE = "pd_node"
+CAM_TOPIC = "/camera/camera/color/image_raw/compressed"
+H, W = 480, 848
+DT = 1.0 / 30
+MAX_AGE_S = 0.2
+MAX_STAMP_AGE_S = 0.5     # camera header.stamp vs node clock
+MAX_VEL_CLIP_FRAMES = 15  # consecutive frames held back by --max-vel
+CAM_SIZES = ((720, 1280), (480, 848))
+INFER_TIMEOUT_S = 0.5
+SUB_STABLE_N, SUB_STABLE_DT = 5, 0.05   # replay_to_pd.py:41
+MEAS_FRESH_S = 0.5                      # replay_to_pd.py:42
+STOP_WAIT_S = 1.0                       # replay_to_pd.py:43
+PROFILE = Path.home() / "rl_ws/robot_control/src/robot_control/profiles/openarm_rh56f1.yaml"
+
+
+def load_limits(path: Path) -> tuple[np.ndarray, np.ndarray]:
+    """(lower, upper) in NAMES order; refuses unless l_aj_i/r_aj_i map to openarm_*_jointi with sign +1."""
+    import yaml
+    rows = {j["canonical"]: j for j in yaml.safe_load(path.read_text())["joints"]}
+    for n, m in zip(NAMES, MEAS):
+        if n not in rows or rows[n]["source"] != m or rows[n]["sign"] != 1:
+            raise SystemExit(f"{path}: {n} is not {m} with sign +1: {rows.get(n)}")
+    return (np.array([rows[n]["lower"] for n in NAMES], float), np.array([rows[n]["upper"] for n in NAMES], float))
+
+
+def limit_step(raw: np.ndarray, prev: np.ndarray, lo: np.ndarray, hi: np.ndarray,
+               max_step: float) -> tuple[np.ndarray, bool, bool]:
+    """Clip to joint limits, then move at most max_step per joint from prev.
+    Returns (target, limit_clipped, velocity_clipped)."""
+    c = np.clip(raw, lo, hi)
+    d = c - prev
+    dc = np.clip(d, -max_step, max_step)
+    return prev + dc, bool((c != raw).any()), bool((dc != d).any())
+
+
+def guard(target: np.ndarray, q: np.ndarray, n_vel: int, vel_clipped: bool, max_err: float, check_err: bool) -> int:
+    """Raise when the target runs away from the arm or --max-vel holds it back too long; returns the new streak."""
+    err = float(np.abs(target - q).max())
+    if check_err and err > max_err:
+        raise RuntimeError(f"max|target - measured| {err:.3f} rad > --max-track-err {max_err}")
+    n_vel = n_vel + 1 if vel_clipped else 0
+    if n_vel > MAX_VEL_CLIP_FRAMES:
+        raise RuntimeError(f"--max-vel clip active for {n_vel} consecutive frames")
+    return n_vel
+
+
+def check_hello(h: dict) -> None:
+    f = h.get("input_features", {})
+    if not (set(f) == {"observation.images.head", "observation.state"} and f["observation.images.head"] == [3, H, W]
+            and h.get("state_dim") == 14 and h.get("action_dim") == 14):
+        raise RuntimeError(f"checkpoint does not match act_tilt (head (3,{H},{W}), state/action 14): {h}")
+
+
+def check_start_gap(raw0: np.ndarray, meas: np.ndarray, tol: float) -> float:
+    gap = float(np.abs(raw0 - meas).max())
+    if gap > tol:
+        raise RuntimeError(f"first action is {gap:.3f} rad from the measured pose (--max-start-gap {tol})")
+    return gap
+
+
+# Handshake helpers: minimal copies of replay_to_pd.py:208-243 (not imported, sim2real is not on this path).
+def pd_sides_seen(names: set[str], sides) -> dict:
+    out = {}
+    for n in (x.lstrip("/") for x in names):
+        if n == PD_NODE:
+            out[n] = set(sides)
+        elif n.startswith(f"{PD_NODE}_poll_"):
+            out[n] = set(n[len(f"{PD_NODE}_poll_"):].split("_")) & set(sides)
+        elif n.startswith(f"{PD_NODE}_") and n[len(PD_NODE) + 1:] in sides:
+            out[n] = {n[len(PD_NODE) + 1:]}
+    return {n: c for n, c in out.items() if c}
+
+
+def missing_pd(names: set[str], sides) -> list[str]:
+    seen = set().union(*pd_sides_seen(names, sides).values()) if names else set()
+    return [s for s in sides if s not in seen]
+
+
+def need_subs(names: set[str], sides, min_subs: int) -> int:
+    return max(min_subs, len(pd_sides_seen(names, sides)))
+
+
+def wait_stable(ok, spin, n: int, timeout: float, clock=time.monotonic) -> bool:
+    t0, streak = clock(), 0
+    while streak < n:
+        if clock() - t0 >= timeout:
+            return False
+        spin()
+        streak = streak + 1 if ok() else 0
+    return True
+
+
+def episode_id() -> int:  # replay_to_pd.py:425
+    return 900_000_000 + (time.time_ns() // 1_000_000) % 99_000_000
+
+
+def _target_of(text: str):  # replay_to_pd.py:431
+    try:
+        return json.loads(text).get("target")
+    except ValueError:
+        return None
+
+
+def _self_check() -> None:
+    lo, hi = load_limits(PROFILE)
+    assert NAMES[0] == "l_aj_1" and NAMES[7] == "r_aj_1" and MEAS[7] == "openarm_right_joint1"
+    assert lo[0] == -3.49066 and hi[7] == 3.49066 and lo[10] == 0.0  # l_aj_1, r_aj_1, r_aj_4 from the profile
+    prev = np.zeros(14)
+    t, lc, vc = limit_step(np.full(14, 0.01), prev, lo, hi, 0.05)
+    assert not lc and not vc and np.allclose(t, 0.01)
+    t, lc, vc = limit_step(np.full(14, 0.1), prev, lo, hi, 0.05)     # velocity limit (0.1 is inside every joint range)
+    assert vc and not lc and np.allclose(t, 0.05)
+    raw = np.zeros(14)
+    raw[10] = -0.3                                                   # r_aj_4 below its 0 limit
+    t, lc, vc = limit_step(raw, prev, lo, hi, 0.05)
+    assert lc and not vc and t[10] == 0.0
+    assert check_start_gap(np.full(14, 0.05), prev, 0.1) == 0.05
+    refused = [lambda: check_start_gap(np.full(14, 0.2), prev, 0.1),
+               lambda: guard(np.full(14, 0.3), prev, 0, False, 0.25, True),
+               lambda: guard(prev, prev, MAX_VEL_CLIP_FRAMES, True, 0.25, True),
+               lambda: check_hello({"input_features": {"observation.images.head": [3, 480, 640],
+                                                       "observation.state": [14]}, "state_dim": 14, "action_dim": 14})]
+    for f in refused:
+        try:
+            f()
+            raise AssertionError("not refused")
+        except RuntimeError:
+            pass
+    assert guard(np.full(14, 0.3), prev, 0, True, 0.25, False) == 1                 # no track check before publish
+    assert guard(prev, prev, MAX_VEL_CLIP_FRAMES, False, 0.25, True) == 0           # streak resets
+    check_hello({"input_features": {"observation.images.head": [3, 480, 848], "observation.state": [14]},
+                 "state_dim": 14, "action_dim": 14})
+    assert missing_pd({"/pd_node_poll_left", "rosbag"}, SIDES) == ["right"]
+    assert missing_pd({"pd_node_poll_left_right"}, SIDES) == [] and need_subs({"pd_node"}, SIDES, 1) == 1
+    print("self-check ok")
+
+
+def launch_server(args, key: str) -> subprocess.Popen:
+    env = dict(os.environ, ACT_TILT_AUTHKEY=key)
+    # own session: Ctrl+C on the bridge must not kill the server mid-call (that would turn a stop into an abort)
+    return subprocess.Popen([args.lerobot_python, str(HERE / "act_tilt_server.py"), "--ckpt", args.ckpt,
+                             "--port", str(args.port)], env=env, start_new_session=True)
+
+
+def connect(args, key: str, proc: subprocess.Popen, stop: threading.Event):
+    t0 = time.monotonic()
+    while time.monotonic() - t0 < args.server_timeout and not stop.is_set():
+        if proc.poll() is not None:
+            raise RuntimeError(f"server exited with {proc.returncode}")
+        try:
+            return Client(("127.0.0.1", args.port), authkey=bytes.fromhex(key))
+        except ConnectionRefusedError:
+            time.sleep(0.5)
+    raise RuntimeError(f"server not ready in {args.server_timeout:g} s (or interrupted)")
+
+
+def stop_server(proc: subprocess.Popen) -> None:
+    try:
+        proc.wait(timeout=5)       # it exits by itself once the connection closes
+    except subprocess.TimeoutExpired:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+
+
+def call(conn, image: bytes, state: np.ndarray, reset: bool, timeout: float) -> np.ndarray:
+    conn.send({"image": image, "state": [float(x) for x in state], "reset": reset})
+    if not conn.poll(timeout):
+        raise RuntimeError(f"policy reply took > {timeout} s")
+    rep = conn.recv()
+    if isinstance(rep, dict):
+        raise RuntimeError(f"server: {rep.get('error')}")
+    a = np.array(rep, float)
+    if a.shape != (14,) or not np.isfinite(a).all():
+        raise RuntimeError(f"bad action {rep}")
+    return a
+
+
+def fresh(tq: float, ti: float) -> tuple[float, float]:
+    now = time.monotonic()
+    if now - tq > MAX_AGE_S or now - ti > MAX_AGE_S:
+        raise RuntimeError(f"stale input: state {now - tq:.3f} s, image {now - ti:.3f} s (max {MAX_AGE_S})")
+    return now - tq, now - ti
+
+
+def _safe(what: str, fn) -> None:
+    try:
+        fn()
+    except Exception as e:  # one failed cleanup step must not skip the others
+        print(f"[bridge] cleanup {what} failed: {type(e).__name__}: {e}")
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--ckpt")
+    ap.add_argument("--execute", action="store_true", help="publish to the pd nodes (robot moves; user approval)")
+    ap.add_argument("--max-s", type=float, default=40.0, help="(0, 120]")
+    ap.add_argument("--max-start-gap", type=float, default=0.10, help="rad, any joint, first action vs measured, (0, 0.3]")
+    ap.add_argument("--max-vel", type=float, default=0.5, help="rad/s per joint on the published target, (0, 1.5]")
+    ap.add_argument("--max-track-err", type=float, default=0.25, help="rad, abort when max|target - measured| exceeds")
+    ap.add_argument("--state-topic", default="/pd_state_broadcaster/joint_states", help="or /joint_states")
+    ap.add_argument("--lerobot-python", default=str(Path.home() / "lerobot_il/.venv/bin/python"))
+    ap.add_argument("--port", type=int, default=6011)
+    ap.add_argument("--server-timeout", type=float, default=180.0)
+    ap.add_argument("--min-subs", type=int, default=1)
+    ap.add_argument("--sub-timeout", type=float, default=3.0)
+    ap.add_argument("--profile", type=Path, default=PROFILE)
+    ap.add_argument("--log", type=Path, default=None, help="npz dir (default il/_work/act_tilt_runs/<time>/)")
+    ap.add_argument("--self-check", action="store_true")
+    args = ap.parse_args()
+    if args.self_check:
+        _self_check()
+        return 0
+    if not args.ckpt:
+        raise SystemExit("--ckpt is required")
+    for name, v, top in (("--max-vel", args.max_vel, 1.5), ("--max-start-gap", args.max_start_gap, 0.3),
+                         ("--max-s", args.max_s, 120.0), ("--max-track-err", args.max_track_err, 1.0)):
+        if not 0 < v <= top:
+            raise SystemExit(f"{name} must be in (0, {top:g}], got {v}")
+    lo, hi = load_limits(args.profile)
+    log_dir = args.log or HERE / "_work/act_tilt_runs" / time.strftime("%Y%m%d_%H%M%S")
+
+    import cv2
+    import rclpy
+    from rclpy.executors import SingleThreadedExecutor
+    from rclpy.node import Node
+    from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
+    from rclpy.signals import SignalHandlerOptions
+    from sensor_msgs.msg import CompressedImage, JointState
+    from std_msgs.msg import String
+
+    stop = threading.Event()
+    signal.signal(signal.SIGINT, lambda *_: stop.set())
+    signal.signal(signal.SIGTERM, lambda *_: stop.set())
+    key = secrets.token_bytes(16).hex()
+    latest = {"q": None, "img": None}   # q: (receipt time, array); img: (receipt time, jpeg bytes, header stamp ns)
+    pd = {s: None for s in SIDES}
+    ep_id = episode_id()
+    proc = conn = node = ex = pub = ep_pubs = hello = prev = None
+    rec = {k: [] for k in ("t", "q_meas", "action_raw", "target", "img_age", "state_age", "latency")}
+    n_pub, error = 0, None
+
+    def inputs():
+        if latest["q"] is None or latest["img"] is None:
+            raise RuntimeError("no state or image yet")
+        (tq, q), (ti, jpg, stamp) = latest["q"], latest["img"]
+        fresh(tq, ti)
+        if stamp and node.get_clock().now().nanoseconds - stamp > MAX_STAMP_AGE_S * 1e9:
+            raise RuntimeError(f"camera header.stamp {(node.get_clock().now().nanoseconds - stamp) / 1e9:.3f} s old")
+        bgr = cv2.imdecode(np.frombuffer(jpg, np.uint8), cv2.IMREAD_COLOR)
+        if bgr is None:
+            raise RuntimeError("JPEG decode failed")
+        if bgr.shape[:2] not in CAM_SIZES:
+            raise RuntimeError(f"camera frame {bgr.shape[1]}x{bgr.shape[0]}, expected 1280x720 or 848x480")
+        rgb = cv2.resize(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB), (W, H), interpolation=cv2.INTER_AREA)
+        return q, rgb.tobytes(), tq, ti
+
+    def send(k, q, qd):
+        msg = JointState()
+        msg.header.stamp = node.get_clock().now().to_msg()
+        msg.header.frame_id = f"{ep_id}:{k}"
+        msg.name, msg.position, msg.velocity, msg.effort = list(NAMES), q.tolist(), qd.tolist(), [0.0] * len(q)
+        pub.publish(msg)
+
+    def finish():
+        """stop (or abort) per arm, then up to STOP_WAIT_S / 0.5 s until both pd report the internal hold."""
+        name = "abort" if error else "stop"
+        reasons = [f"act_tilt_bridge: {error}" if error else "act_tilt_bridge done"]
+        extra = {} if error else {"object_anchor": None, "home_q": {}}
+        text = json.dumps({"episode": ep_id, "event": name, **extra, "reasons": reasons, "t_ns": time.time_ns()})
+        for p in ep_pubs:
+            p.publish(String(data=text))
+        t1 = time.monotonic()
+        while time.monotonic() - t1 < (0.5 if error else STOP_WAIT_S) and any(v != "internal" for v in pd.values()):
+            if not error:                     # replay_to_pd.py:410-413: keep the last target until pd holds it
+                send(n_pub, prev, np.zeros(14))
+            time.sleep(DT)
+        print(f"[bridge] episode {name} -> pd target {pd!r}")
+
+    def save():
+        log_dir.mkdir(parents=True, exist_ok=True)
+        np.savez(log_dir / "act_tilt_run.npz", **{k: np.array(v) for k, v in rec.items()}, names=np.array(NAMES),
+                 executed=args.execute, hello=json.dumps(hello), error=str(error or ""))
+        print(f"[bridge] {len(rec['t'])} steps, {n_pub} published -> {log_dir / 'act_tilt_run.npz'}")
+
+    try:
+        proc = launch_server(args, key)
+        conn = connect(args, key, proc, stop)
+        if not conn.poll(30.0):
+            raise RuntimeError("no hello from the server")
+        hello = conn.recv()
+        print(f"[bridge] policy {json.dumps(hello)}")
+        check_hello(hello)
+
+        rclpy.init(signal_handler_options=SignalHandlerOptions.NO)
+        node = Node("act_tilt_bridge")
+
+        def on_state(m):
+            d = dict(zip(m.name, m.position))
+            if all(n in d for n in MEAS):
+                latest["q"] = (time.monotonic(), np.array([d[n] for n in MEAS]))
+
+        def on_image(m):
+            latest["img"] = (time.monotonic(), bytes(m.data), m.header.stamp.sec * 1_000_000_000 + m.header.stamp.nanosec)
+
+        node.create_subscription(JointState, args.state_topic, on_state, qos_profile_sensor_data)
+        node.create_subscription(CompressedImage, CAM_TOPIC, on_image, qos_profile_sensor_data)
+        for s in SIDES:
+            node.create_subscription(String, PD_STATUS.format(side=s), lambda m, s=s: pd.update({s: _target_of(m.data)}), 10)
+        if args.execute:
+            pub = node.create_publisher(JointState, TOPIC, 10)
+            latched = QoSProfile(depth=10, reliability=ReliabilityPolicy.RELIABLE, durability=DurabilityPolicy.TRANSIENT_LOCAL)
+            ep_pubs = [node.create_publisher(String, EPISODE_TOPIC_SIDE.format(side=s), latched) for s in SIDES]
+        ex = SingleThreadedExecutor()
+        ex.add_node(node)
+        threading.Thread(target=ex.spin, daemon=True).start()
+
+        t0 = time.monotonic()
+        while time.monotonic() - t0 < 5.0 and not stop.is_set():
+            try:
+                inputs()
+                break
+            except RuntimeError:
+                time.sleep(0.05)
+        if args.execute:
+            def names():
+                return {i.node_name for i in node.get_subscriptions_info_by_topic(TOPIC)}
+
+            def ready():
+                nm = names()
+                return not missing_pd(nm, SIDES) and pub.get_subscription_count() >= need_subs(nm, SIDES, args.min_subs)
+
+            if not wait_stable(ready, lambda: time.sleep(SUB_STABLE_DT), SUB_STABLE_N, args.sub_timeout):
+                raise RuntimeError(f"pd not subscribed: missing {missing_pd(names(), SIDES)}, "
+                                   f"subs {pub.get_subscription_count()} ({args.sub_timeout:g} s)")
+            print(f"[bridge] {TOPIC} subscribers: {sorted(names())}")
+            t_ok = time.monotonic()           # measurement taken during the wait may be old: need a new one
+            while time.monotonic() - t_ok < MEAS_FRESH_S and (latest["q"] is None or latest["q"][0] <= t_ok):
+                time.sleep(0.01)
+            if latest["q"] is None or latest["q"][0] <= t_ok:
+                raise RuntimeError(f"no fresh {args.state_topic} within {MEAS_FRESH_S} s after the pd wait")
+        q, img, _, _ = inputs()
+        call(conn, img, q, True, 30.0)        # warm-up (CUDA init); the real run resets again
+        print(f"[bridge] {'EXECUTE' if args.execute else 'dry run'} ep {ep_id}, {args.max_s:g} s")
+        sec = {"lat": [], "ia": [], "sa": [], "err": 0.0, "clip": 0, "resync": 0}
+        t_start = t_begin = time.monotonic()   # t_start shifts on resync, t_begin does not
+        k = n_vel = 0
+        while not stop.is_set() and time.monotonic() - t_begin < args.max_s:
+            q, img, tq, ti = inputs()
+            tc = time.perf_counter()
+            raw = call(conn, img, q, k == 0, INFER_TIMEOUT_S)
+            lat = (time.perf_counter() - tc) * 1000
+            sa, ia = fresh(tq, ti)            # again after the reply: inference time counts
+            if k == 0:
+                print(f"[bridge] start gap {check_start_gap(raw, q, args.max_start_gap):.3f} rad")
+                prev = q
+            target, lim_c, vel_c = limit_step(raw, prev, lo, hi, args.max_vel * DT)
+            n_vel = guard(target, q, n_vel, vel_c, args.max_track_err, n_pub > 0)
+            if args.execute:
+                send(k, target, np.zeros(14) if k == 0 else (target - prev) / DT)
+                n_pub += 1
+            prev = target
+            for name, v in zip(rec, (time.monotonic() - t_begin, q, raw, target, ia, sa, lat)):
+                rec[name].append(v)
+            for name, v in (("lat", lat), ("ia", ia), ("sa", sa)):
+                sec[name].append(v)
+            sec["err"] = max(sec["err"], float(np.abs(target - q).max()))
+            sec["clip"] += lim_c or vel_c
+            k += 1
+            if k % 30 == 0:
+                print(f"[bridge] {k / 30:4.0f} s  infer ms mean {np.mean(sec['lat']):.1f} max {max(sec['lat']):.1f}  "
+                      f"age ms img {1000 * max(sec['ia']):.0f} state {1000 * max(sec['sa']):.0f}  "
+                      f"max|target-meas| {sec['err']:.3f}  clipped {sec['clip']}/30  resync {sec['resync']}", flush=True)
+                sec = {"lat": [], "ia": [], "sa": [], "err": 0.0, "clip": 0, "resync": 0}
+            wait = t_start + k * DT - time.monotonic()
+            if wait < -0.5 * DT:              # late by half a frame: shift the schedule so no two targets go back to back
+                t_start -= wait
+                wait = 0.0
+                sec["resync"] += 1
+            time.sleep(max(0.0, wait))
+    except Exception as e:  # any failure ends in an abort event (if anything was sent) and a non-zero exit
+        error = f"{type(e).__name__}: {e}"
+        print(f"[bridge] ERROR {error}")
+    finally:
+        if n_pub:
+            _safe("episode event", finish)
+        elif error and args.execute:
+            print("[bridge] nothing was published")
+        if rec["t"]:
+            _safe("npz", save)
+        if conn is not None:
+            _safe("conn", conn.close)
+        if proc is not None:
+            _safe("server", lambda: stop_server(proc))
+        if ex is not None:
+            _safe("executor", ex.shutdown)
+        if node is not None:
+            _safe("node", node.destroy_node)
+        _safe("rclpy", lambda: rclpy.ok() and rclpy.shutdown())
+    return 2 if error else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
