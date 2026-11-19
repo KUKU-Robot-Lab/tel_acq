@@ -45,6 +45,7 @@ DT = 1.0 / 30
 MAX_AGE_S = 0.2
 MAX_STAMP_AGE_S = 0.5     # camera header.stamp vs node clock
 MAX_VEL_CLIP_FRAMES = 15  # consecutive frames held back by --max-vel
+HANDOVER_FRAMES = 10      # after the start ramp the arm speed cap grows --ramp-vel -> --max-vel over these frames (sim 11.20: else 0.25 -> 1.0 rad/s in one frame)
 CAM_SIZES = ((720, 1280), (480, 848))
 INFER_TIMEOUT_S = 0.5
 SUB_STABLE_N, SUB_STABLE_DT = 5, 0.05   # replay_to_pd.py:41
@@ -561,7 +562,9 @@ def main() -> int:
             sa, ia = fresh(tq, ti)            # again after the reply: inference time counts
             if k == n_ramp:                   # policy hand-over: its next target must sit next to the ramp's end
                 print(f"[bridge] hand-over gap {check_start_gap(raw[:14], prev[:14], args.max_start_gap):.3f} rad")
-            target, lim_c, vel_c = limit_step(raw[:14], prev[:14], lo, hi, args.max_vel * DT)
+            m = k - n_ramp + 1
+            vmax = args.max_vel if m >= HANDOVER_FRAMES else args.ramp_vel + (args.max_vel - args.ramp_vel) * m / HANDOVER_FRAMES
+            target, lim_c, vel_c = limit_step(raw[:14], prev[:14], lo, hi, vmax * DT)
             n_vel = guard(target, q[:14], n_vel, vel_c, args.max_track_err, n_pub > 0)
             if n_dim == 16:   # head: window + speed clip only; the driver clamps again and leaves stream mode on a stall
                 ht, hl, hv = limit_step(raw[14:], prev[14:], hlo, hhi, np.deg2rad(args.max_head_vel) * DT)
