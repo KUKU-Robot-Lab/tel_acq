@@ -566,7 +566,7 @@ def rollout(env, U, cli, out: Path, tag: str, seed: int, ep: int | None) -> tupl
             "first_action_jump_deg_max_mean_env": float(np.abs(jump).max(1).mean()) if jump is not None else -1, "head_start_enc_deg": np.degrees(h0).round(2).tolist(),
             "head_act_env0_enc_deg_first_last": np.degrees(np.array(head_act)[[0, -1]]).round(1).tolist() if head_act else [], "n_phys_err": int(nan.sum()), "env0_n_in": rows[0]["n_in_rcv"], "env0_success": rows[0]["success"]}
     if ep is not None:
-        info["rec_state0_minus_tilt_now"] = np.round(rec_s[0] - np.array(TILT_NOW), 3).tolist()
+        info["rec_state0_minus_tilt_now"] = np.round(rec_s[0, :14] - np.array(TILT_NOW), 3).tolist()
     print(f"{TAG} {json.dumps(info)} · rcv mean {np.mean([r['n_in_rcv'] for r in rows]):.2f}/{BEADS}", flush=True)
     return rows, info
 
