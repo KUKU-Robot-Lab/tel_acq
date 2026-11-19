@@ -54,6 +54,8 @@ ap.add_argument("--bead_jitter_mm", type=float, default=1.5, help="per-env xy ji
 ap.add_argument("--headcam", default=str(HERE / "headcam_median_tilt58.json"))
 ap.add_argument("--cam_pose", default="static_dpan-2_dtilt-14")
 ap.add_argument("--video", type=int, default=1, help="mp4 of env 0: front view + head camera")
+ap.add_argument("--trace", type=int, default=0, help="save <name>_trace.npz: cup/mouth/hand poses, joints, bead counts per step")
+ap.add_argument("--move_s", type=float, default=2.0, help="bank pose -> start pose min-jerk time")
 ap.add_argument("--out", default="")
 ap.add_argument("--port", type=int, default=6071)
 ap.add_argument("--lerobot_py", default=next((p for p in (Path.home() / "rl_ws/venvs/lerobot_il/bin/python",
@@ -80,7 +82,7 @@ from openarm.agnostic.tasks.rh_tilt_r.rh_tilt_env import RhTiltEnv, _minjerk  # 
 TAG = "[act_sim]"
 FPS = 30
 BEAD_D, BEADS = 0.008, 20                       # tilt_lab: 8 mm x 20 is closer to the real robot than 12 mm x 40
-MOVE_S, SETTLE_S = 2.0, 1.0                     # bank pose -> start pose (min-jerk), then hold
+MOVE_S, SETTLE_S = A.move_s, 1.0                # bank pose -> start pose (min-jerk), then hold
 # sim2real config rh56f1_pour_start.yaml = start of the bank's tilt trajectory. Policy order: left 7 then right 7.
 TILT_NOW = [0.5879, -0.4043, -0.0718, 1.7017, -0.0581, -0.2657, -0.5506,
             -0.5814, 0.2908, -0.0098, 1.6084, 0.1172, 0.1432, 0.6816]
@@ -225,6 +227,26 @@ class Mp4:
             raise RuntimeError(f"{TAG} mp4_pipe failed")
 
 
+def trace_step(U, tr: dict) -> None:
+    """Env-local poses: cup roots, cup z axes, mouths, actual cup-in-palm (T_in) and arm joints."""
+    o = U.scene.env_origins
+    rec = {}
+    for tag, obj, top in (("src", U.cup, U._src_top.unsqueeze(-1)), ("rcv", U.rcv, float(U.cfg.rcv_zr[1]))):
+        p, R = U._cup_true(obj)
+        rec[f"{tag}_pos"], rec[f"{tag}_z"], rec[f"{tag}_mouth"] = p - o, R[:, :, 2], p - o + R[:, :, 2] * top
+    for side, obj in (("r", U.cup), ("l", U.rcv)):
+        p, R = U._cup_true(obj)
+        T = torch.eye(4, device=U.device).repeat(U.num_envs, 1, 1)
+        T[:, :3, :3], T[:, :3, 3] = R, p
+        rec[f"tin_{side}"] = torch.linalg.inv(U._palm_T(side)) @ T                 # actual cup pose in the palm
+        rec[f"tin_bank_{side}"] = U._T_in[side]
+    rec["q"], rec["q_cmd"] = U.robot.data.joint_pos[:, U.pidx], torch.cat([U._q_cmd["l"], U._q_cmd["r"]], -1)
+    for k in ("n_in", "n_src", "n_lost"):
+        rec[k] = U._stat[k]
+    for k, v in rec.items():
+        tr.setdefault(k, []).append(v.float().cpu().numpy())
+
+
 def gpu_mib() -> int:
     o = subprocess.run(["nvidia-smi", "--query-gpu=memory.used", "--format=csv,noheader,nounits"], capture_output=True, text=True)
     return int(o.stdout.split()[0]) if o.returncode == 0 else -1
@@ -250,7 +272,7 @@ def rollout(env, U, cli, out: Path, tag: str, seed: int, ep: int | None) -> tupl
         U.scene["front_cam"].set_world_poses_from_view(o + torch.tensor(FRONT[2], device=dev), o + torch.tensor(FRONT[3], device=dev))
         vids = {"front": Mp4(out / f"{name}_front.mp4", FRONT[0], FRONT[1]), "head": Mp4(out / f"{name}_head.mp4", 848, 480)}
     zero = torch.zeros(N, int(U.cfg.action_space), device=dev)
-    t0, q = time.monotonic(), None
+    t0, q, tr = time.monotonic(), None, {}
     start_err, nan = {}, torch.zeros(N, dtype=torch.bool, device=dev)
     for k in range(n_pre + n_run):
         j = k - n_pre
@@ -273,12 +295,22 @@ def rollout(env, U, cli, out: Path, tag: str, seed: int, ep: int | None) -> tupl
                 U.ext = q[:, j % nas]
         env.step(zero)
         nan |= ~torch.isfinite(U.robot.data.joint_pos).all(-1)
+        if A.trace:
+            trace_step(U, tr)
         for cam, v in vids.items():
             v.add(U.scene[f"{cam}_cam"].data.output["rgb"][0])
         if k % 300 == 0:
             s = U._stat
             print(f"{TAG} {name} step {k}/{n_pre + n_run} {time.monotonic() - t0:.0f} s · rcv {float(s['n_in'].mean()):.1f} "
                   f"src {float(s['n_src'].mean()):.1f} lost {float(s['n_lost'].mean()):.1f}", flush=True)
+    if A.trace:
+        st = U._bead_stats()
+        p, R = U._cup_true(U.rcv)
+        tr["bead_in_rcv_frame"] = [torch.einsum("nji,nkj->nki", R, st["beads"] - p.unsqueeze(1)).cpu().numpy()]
+        for k in ("in_rcv", "in_src", "lost"):
+            tr[k] = [st[k].cpu().numpy()]
+        np.savez_compressed(out / f"{name}_trace.npz", n_pre=n_pre, bank_row=U._row.cpu().numpy(),
+                            **{k: np.stack(v) for k, v in tr.items()})
     for v in vids.values():
         v.close()
     s = U._stat
