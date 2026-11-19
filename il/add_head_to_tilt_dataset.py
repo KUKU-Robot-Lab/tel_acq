@@ -36,8 +36,24 @@ def head_rows(seg: dict) -> tuple[np.ndarray, np.ndarray] | None:
     raw = raw.sort_values("index").reset_index(drop=True).iloc[seg["start"]:seg["end"]]
     if "observation.head.state" not in raw:
         return None
-    return (np.stack(raw["observation.head.state"].values).astype(np.float32),
-            np.stack(raw["action.head"].values).astype(np.float32))
+    return (fill_gaps(np.stack(raw["observation.head.state"].values).astype(np.float32), seg["name"]),
+            fill_gaps(np.stack(raw["action.head"].values).astype(np.float32), seg["name"]))
+
+
+def fill_gaps(x: np.ndarray, name: str = "") -> np.ndarray:
+    """The recorder writes (0, 0) when no head sample was fresh (11.02: ~30 %); interpolate those rows
+    (hold at the ends) so the policy never learns a 0-deg neck target."""
+    bad = np.all(x == 0, axis=1)
+    if not bad.any():
+        return x
+    if bad.all():
+        raise SystemExit(f"{name}: head all zero")
+    ok = np.flatnonzero(~bad)
+    t = np.arange(len(x))
+    out = np.stack([np.interp(t, ok, x[ok, j]) for j in range(x.shape[1])], 1).astype(np.float32)
+    runs = np.diff(np.flatnonzero(np.diff(np.r_[0, bad.astype(int), 0])))[::2]
+    print(f"{name}: filled {int(bad.sum())} head rows, longest gap {int(runs.max())} frames")
+    return out
 
 
 def main() -> None:
