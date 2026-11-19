@@ -321,6 +321,21 @@ def main() -> int:
         np.savez(log_dir / "act_tilt_run.npz", **{k: np.array(v) for k, v in rec.items()}, names=np.array(NAMES),
                  executed=args.execute, hello=json.dumps(hello), error=str(error or ""))
         print(f"[bridge] {len(rec['t'])} steps, {n_pub} published -> {log_dir / 'act_tilt_run.npz'}")
+        # summary.json: the one file the s2r console card reads (11.19 s2r:deploy)
+        lat = np.array(rec["latency"], dtype=float) * 1000
+        gap = (np.abs(np.array(rec["target"]) - np.array(rec["q_meas"])).max()
+               if rec["target"] and len(rec["target"]) == len(rec["q_meas"]) else None)
+        summary = {"ckpt": str(args.ckpt), "executed": bool(args.execute), "steps": len(rec["t"]), "published": n_pub,
+                   "seconds": round(rec["t"][-1] - rec["t"][0], 2) if len(rec["t"]) > 1 else 0.0,
+                   "result": "abort" if error else "ok", "error": str(error or ""),
+                   "latency_ms": ({"p50": round(float(np.percentile(lat, 50)), 1),
+                                   "p95": round(float(np.percentile(lat, 95)), 1),
+                                   "max": round(float(lat.max()), 1)} if lat.size else None),
+                   "max_target_minus_measured_rad": None if gap is None else round(float(gap), 4),
+                   "max_img_age_s": round(float(max(rec["img_age"])), 3) if rec["img_age"] else None,
+                   "max_state_age_s": round(float(max(rec["state_age"])), 3) if rec["state_age"] else None,
+                   "max_vel": args.max_vel}
+        (log_dir / "summary.json").write_text(json.dumps(summary, indent=1), encoding="utf-8")
 
     try:
         proc = launch_server(args, key)
@@ -425,8 +440,7 @@ def main() -> int:
             _safe("episode event", finish)
         elif error and args.execute:
             print("[bridge] nothing was published")
-        if rec["t"]:
-            _safe("npz", save)
+        _safe("npz", save)  # also when nothing ran: the console card always finds summary.json
         if conn is not None:
             _safe("conn", conn.close)
         if proc is not None:
