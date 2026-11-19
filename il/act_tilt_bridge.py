@@ -110,12 +110,18 @@ def check_start_gap(raw0: np.ndarray, meas: np.ndarray, tol: float, what: str = 
     return gap
 
 
+# s2r head driver stream limits (head_camset_rh56f1_h2048.yaml, 11.20 s2r:deploy): pan [-45, 45], tilt [-2, 82] deg, 60 deg/s
+DRIVER_HEAD_LO_DEG, DRIVER_HEAD_HI_DEG = (-45.0, -2.0), (45.0, 82.0)
+
+
 def head_window(station: Path = STATION) -> tuple[np.ndarray, np.ndarray]:
     """(lower, upper) rad of [pan, tilt]: the motion_acq head window the demonstrations were recorded in."""
     sys.path.insert(0, str(HERE.parent / "src"))
     from motion_acq.head.config import load_head_config
     c = load_head_config(station, allow_fake_default=False)
-    return np.deg2rad([c.pan_window[0], c.tilt_window[0]]), np.deg2rad([c.pan_window[1], c.tilt_window[1]])
+    lo = np.maximum([c.pan_window[0], c.tilt_window[0]], DRIVER_HEAD_LO_DEG)  # the s2r head driver clips beyond its range
+    hi = np.minimum([c.pan_window[1], c.tilt_window[1]], DRIVER_HEAD_HI_DEG)
+    return np.deg2rad(lo), np.deg2rad(hi)
 
 
 def head_from_js(urdf_rad) -> np.ndarray:
@@ -205,7 +211,7 @@ def _self_check() -> None:
     js = HEAD_URDF_SIGN * np.deg2rad([body["pan_deg"], body["tilt_deg"]])
     assert js[0] > 0 and np.allclose(head_from_js(js), x)   # encoder pan -6.6 deg is URDF +6.6 deg
     hlo, hhi = head_window()
-    assert np.allclose(np.rad2deg(hlo), [-22.9, -4.0]) and np.allclose(np.rad2deg(hhi), [17.1, 86.8])
+    assert np.allclose(np.rad2deg(hlo), [-22.9, -2.0]) and np.allclose(np.rad2deg(hhi), [17.1, 82.0])
     hp = np.deg2rad([0.0, 80.0])
     t, lc, vc = limit_step(np.deg2rad([-40.0, 95.0]), hp, hlo, hhi, np.deg2rad(60.0) * DT)
     assert lc and vc and np.allclose(np.rad2deg(t), [-2.0, 82.0])        # window, then 2 deg/frame
@@ -290,9 +296,9 @@ def main() -> int:
     ap.add_argument("--execute", action="store_true", help="publish to the pd nodes (robot moves; user approval)")
     ap.add_argument("--max-s", type=float, default=40.0, help="(0, 120]")
     ap.add_argument("--max-start-gap", type=float, default=0.10, help="rad, any joint, first action vs measured, (0, 0.3]")
-    ap.add_argument("--max-vel", type=float, default=0.5, help="rad/s per joint on the published target, (0, 1.5]")
+    ap.add_argument("--max-vel", type=float, default=1.0, help="rad/s per joint on the published target, (0, 1.5]")
     ap.add_argument("--max-track-err", type=float, default=0.25, help="rad, abort when max|target - measured| exceeds")
-    ap.add_argument("--max-head-vel", type=float, default=60.0, help="deg/s per head axis (16-dim ckpt), (0, 120]")
+    ap.add_argument("--max-head-vel", type=float, default=60.0, help="deg/s per head axis (16-dim ckpt), (0, 60] (the head driver caps at 60)")
     ap.add_argument("--max-head-start-gap", type=float, default=10.0, help="deg, head first action vs measured, (0, 30]")
     ap.add_argument("--state-topic", default="/pd_state_broadcaster/joint_states", help="or /joint_states")
     ap.add_argument("--lerobot-python", default=str(Path.home() / "lerobot_il/.venv/bin/python"))
@@ -311,7 +317,7 @@ def main() -> int:
         raise SystemExit("--ckpt is required")
     for name, v, top in (("--max-vel", args.max_vel, 1.5), ("--max-start-gap", args.max_start_gap, 0.3),
                          ("--max-s", args.max_s, 120.0), ("--max-track-err", args.max_track_err, 1.0),
-                         ("--max-head-vel", args.max_head_vel, 120.0), ("--max-head-start-gap", args.max_head_start_gap, 30.0)):
+                         ("--max-head-vel", args.max_head_vel, 60.0), ("--max-head-start-gap", args.max_head_start_gap, 30.0)):
         if not 0 < v <= top:
             raise SystemExit(f"{name} must be in (0, {top:g}], got {v}")
     lo, hi = load_limits(args.profile)
