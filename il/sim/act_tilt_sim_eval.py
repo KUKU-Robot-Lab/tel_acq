@@ -59,6 +59,8 @@ ap.add_argument("--move_s", type=float, default=2.0, help="bank pose -> start po
 ap.add_argument("--attach", type=int, default=0, help="1 = both cups rigid to the palms (pose set every physics step), hands open")
 ap.add_argument("--src_off", default="", help="attach: source cup offsets from the bank T_in 'du,da,tv,tu;...' (mm away from the palm, "
                 "mm along the cup axis, deg about v = a x u, deg about u); env i gets entry i %% len")
+ap.add_argument("--closed_start", choices=["tilt_now", "knot"], default="tilt_now",
+                help="closed mode start: fixed tilt_now, or each bank row's first tilt-trajectory knot")
 ap.add_argument("--rcv_off", default="", help="attach: same for the receiver cup (left hand)")
 ap.add_argument("--colors", type=int, default=0, help="paint shapes with the real head-camera colors")
 ap.add_argument("--holder_cups", type=int, default=1, help="0 = empty holders (as in the demos)")
@@ -446,6 +448,8 @@ def trace_step(U, tr: dict) -> None:
         rec[f"tin_{side}"] = torch.linalg.inv(U._palm_T(side)) @ T                 # actual cup pose in the palm
         rec[f"tin_bank_{side}"] = U._T_in[side]
     rec["q"], rec["q_cmd"] = U.robot.data.joint_pos[:, U.pidx], torch.cat([U._q_cmd["l"], U._q_cmd["r"]], -1)
+    for side in "rl":
+        rec[f"palm_{side}"] = U.robot.data.body_pos_w[:, U._palm_b[side]] - o
     for k in ("n_in", "n_src", "n_lost"):
         rec[k] = U._stat[k]
     for k, v in rec.items():
@@ -470,7 +474,13 @@ def rollout(env, U, cli, out: Path, tag: str, seed: int, ep: int | None) -> tupl
     h0 = rec_s[0, 14:16] if D == 16 and ep is not None else HEAD_MEDIAN if D == 16 else np.radians(MOUNT_INFO[:2])
     U.head_start[:] = torch.tensor([-h0[0], h0[1]], device=dev, dtype=torch.float32)
     env.reset(seed=seed * 1000 + (ep or 0))
-    U.q_start[:] = torch.tensor(rec_s[0, :14] if ep is not None else TILT_NOW, device=dev)
+    if ep is not None:
+        U.q_start[:] = torch.tensor(rec_s[0, :14], device=dev)
+    elif A.closed_start == "knot":                                        # the bank row's own first tilt knot (planned per grasp)
+        r = U._pb.rows
+        U.q_start[:] = torch.cat([r["ql_traj"][U._row, 0], r["qr_traj"][U._row, 0]], -1).to(dev)
+    else:
+        U.q_start[:] = torch.tensor(TILT_NOW, device=dev)
     head_act, T_LC = [], torch.tensor(MOUNT_T, device=dev, dtype=torch.float32)
     n_pre = round((MOVE_S + SETTLE_S) * FPS)
     n_run = len(rec_s) + round(A.hold_s * FPS) if ep is not None else round(A.closed_s * FPS)
