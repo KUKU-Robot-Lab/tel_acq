@@ -72,6 +72,12 @@ ap.add_argument("--holder_cups", type=int, default=1, help="0 = empty holders (a
 ap.add_argument("--out", default="")
 ap.add_argument("--port", type=int, default=6071)
 ap.add_argument("--max_vel", type=float, default=1.0, help="rad/s per arm joint on the published target, like act_tilt_bridge (0 = off)")
+ap.add_argument("--start_ramp_vel", type=float, default=0.0, help="rad/s straight ramp to the first (reset) policy target before "
+                "the policy loop, like act_tilt_bridge 6e6d3ac (0 = off; needs --temporal_ensemble)")
+ap.add_argument("--ramp_reset", type=int, default=0, help="1 = at the ramp end call the policy with reset=True again (variant B)")
+ap.add_argument("--handover_frames", type=int, default=0, help="after the ramp, policy step m < K caps the arm at ramp_vel + "
+                "(max_vel - ramp_vel) * m / K rad/s (bridge 35ac30d; 0 = off)")
+ap.add_argument("--max_ramp_gap", type=float, default=0.25, help="rad: env refuses the ramp above this (bridge --max-ramp-gap)")
 ap.add_argument("--max_acc", type=float, default=0.0, help="rad/s^2 per arm joint on the published target velocity (0 = off)")
 ap.add_argument("--n_action_steps", type=int, default=0, help="execute this many actions of each chunk (0 = the checkpoint's)")
 ap.add_argument("--temporal_ensemble", type=float, default=0.0, help="ACT temporal ensembling coeff (0 = off; e.g. 0.01, negative favors newer chunks): query every step")
@@ -448,6 +454,57 @@ def gpu_mib() -> int:
     return int(o.stdout.split()[0]) if o.returncode == 0 else -1
 
 
+class EnvEnsembler:
+    """ACT TemporalEnsembler (lerobot: weight exp(-coeff * i), i = 0 for the oldest prediction) with a clock per env,
+    so an env can pause its policy calls (start ramp) while the others go on. add(chunk, clk): chunk (N,T,D) predicted
+    at env clock clk (N,), -1 = this env did not take it. act(pk): ensembled action at env clock pk (N,)."""
+
+    def __init__(self, coeff: float):
+        self.coeff, self.hist = coeff, []
+
+    def add(self, chunk: torch.Tensor, clk: torch.Tensor) -> None:
+        self.hist.append((chunk, clk.clone()))
+
+    def forget(self, mask: torch.Tensor) -> None:
+        """reset=True for the envs in mask: drop their earlier chunks."""
+        for _, k in self.hist:
+            k[mask] = -1
+
+    def act(self, pk: torch.Tensor) -> torch.Tensor:
+        T = self.hist[0][0].shape[1]
+        self.hist = [(c, k) for c, k in self.hist if bool(((k >= 0) & (pk - k < T)).any())]
+        ar = torch.arange(len(pk), device=pk.device)
+        acc, wsum, rank = 0.0, torch.zeros(len(pk), device=pk.device), torch.zeros(len(pk), device=pk.device)
+        for c, k in self.hist:                                            # oldest first
+            off = pk - k
+            ok = ((k >= 0) & (off >= 0) & (off < T)).float()
+            w = torch.exp(-self.coeff * rank) * ok
+            acc = acc + w.unsqueeze(-1) * c[ar, off.clamp(0, T - 1)]
+            wsum, rank = wsum + w, rank + ok
+        return acc / wsum.clamp(min=1e-12).unsqueeze(-1)
+
+
+def check_ensembler() -> None:
+    """Self-check: same clock for all envs = the plain ensembler; a paused env sees only its own chunks."""
+    g = torch.Generator().manual_seed(0)
+    C = [torch.randn(3, 5, 2, generator=g) for _ in range(8)]
+    e = EnvEnsembler(0.1)
+    for j, c in enumerate(C):
+        e.add(c, torch.full((3,), j))
+        live = [(s, x) for s, x in enumerate(C[: j + 1]) if j - s < 5]
+        w = torch.exp(-0.1 * torch.arange(len(live), dtype=torch.float32))
+        ref = sum(wi * x[:, j - s] for wi, (s, x) in zip(w, live)) / w.sum()
+        assert torch.allclose(e.act(torch.full((3,), j)), ref, atol=1e-6)
+    e = EnvEnsembler(0.1)                                                 # env 1 ramps 3 steps after the reset chunk
+    e.add(C[0], torch.zeros(3, dtype=torch.long))
+    for j in range(1, 4):
+        e.add(C[j], torch.tensor([j, -1, j]))
+    assert torch.allclose(e.act(torch.tensor([3, 0, 3]))[1], C[0][1, 0])
+    e.add(C[4], torch.tensor([4, 1, 4]))                                  # env 1's first post-ramp call = its clock 1
+    w = torch.exp(-0.1 * torch.arange(2.0))
+    assert torch.allclose(e.act(torch.tensor([4, 1, 4]))[1], (w[0] * C[0][1, 1] + w[1] * C[4][1, 0]) / w.sum(), atol=1e-6)
+
+
 def rollout(env, U, cli, out: Path, tag: str, seed: int, ep: int | None) -> tuple[list[dict], dict]:
     N, dev = U.num_envs, U.device
     jn = [U.robot.data.joint_names[i] for i in U.pidx.tolist()]
@@ -484,7 +541,16 @@ def rollout(env, U, cli, out: Path, tag: str, seed: int, ep: int | None) -> tupl
     v_prev = torch.zeros(N, 14, device=dev)                                # published target velocity [rad/s]
     lag = []                                                              # per step: max over arm joints |raw policy target - published|
     v_meas_prev = None
-    ens = []                                                              # temporal ensembling: (step, chunk) pairs
+    ens = EnvEnsembler(A.temporal_ensemble) if A.temporal_ensemble != 0 else None
+    if A.start_ramp_vel > 0 and (ens is None or A.replay):
+        raise SystemExit(f"{TAG} --start_ramp_vel needs --temporal_ensemble (and a policy, not --replay)")
+    ramp_n = torch.zeros(N, dtype=torch.long, device=dev)                  # per-env ramp steps (0 = no ramp)
+    rejected = torch.zeros(N, dtype=torch.bool, device=dev)
+    q0 = a0 = None
+    handover = torch.full((N,), float("nan"), device=dev)                  # max |first post-ramp target - ramp end| [rad]
+    ho_step = torch.full((N,), float("nan"), device=dev)                   # published target change at the hand-over step [rad]
+    ho_vel30 = torch.zeros(N, device=dev)                                  # max published velocity, 30 steps after hand-over [rad/s]
+    seg = {k: torch.zeros(N, 2, device=dev) for k in ("vel", "acc")}        # per env max, [start segment, pour segment]
     recd = {k: [] for k in ("q_all", "cup_r", "cup_l", "beads")} if A.record else None
     name = f"{A.mode}_{tag}_" + (f"ep{ep}_" if ep is not None else "") + f"seed{seed}_env0"
     vids = {}
@@ -521,7 +587,10 @@ def rollout(env, U, cli, out: Path, tag: str, seed: int, ep: int | None) -> tupl
             if A.replay:
                 raw = torch.tensor(rec_a[min(j, len(rec_a) - 1), :14], device=dev).expand(N, 14)
             elif ep is None or j < len(rec_s):                            # open: hold the last target after the recording
-                if A.temporal_ensemble != 0 or j % nas == 0:
+                ramping = (j < ramp_n) | rejected
+                pk = torch.where(ramp_n > 0, j - ramp_n + (0 if A.ramp_reset else 1), torch.full_like(ramp_n, j)).clamp(min=0) \
+                    if A.start_ramp_vel > 0 else torch.full_like(ramp_n, j)  # per-env policy clock (frozen during the ramp)
+                if (ens is not None and (j == 0 or A.start_ramp_vel <= 0 or bool((~ramping).any()))) or (ens is None and j % nas == 0):
                     st = U.robot.data.joint_pos[:, U.pidx]
                     if D == 16:                                           # open: recorded neck, closed: sim neck
                         hs = torch.tensor(rec_s[j, 14:16], device=dev).expand(N, 2) if ep is not None else U.head_policy()
@@ -535,11 +604,19 @@ def rollout(env, U, cli, out: Path, tag: str, seed: int, ep: int | None) -> tupl
                     q = torch.from_numpy(cli.chunk(st, **src).copy()).to(dev)
                     if j == 0:                                            # how far the first action jumps from the start state
                         jump = np.degrees((q[:, 0, :14].cpu().numpy() - st[:, :14])).round(1)
-                    if A.temporal_ensemble != 0:
-                        ens = [(s0, c) for s0, c in ens if j - s0 < c.shape[1]] + [(j, q)]
-                if A.temporal_ensemble != 0:                               # ACT TemporalEnsembler: oldest prediction weight exp(0)
-                    w = torch.exp(-A.temporal_ensemble * torch.arange(len(ens), device=dev, dtype=torch.float32))
-                    raw = sum(wi * c[:, j - s0] for wi, (s0, c) in zip(w, ens)) / w.sum()
+                    if ens is not None:                                   # envs still ramping do not take this chunk
+                        if A.ramp_reset and j > 0:                        # variant B: reset=True at the hand-over
+                            ens.forget((j == ramp_n) & ~rejected)
+                        ens.add(q, torch.where(ramping & (j > 0), torch.full_like(pk, -1), pk))
+                if ens is not None:                                       # ACT TemporalEnsembler, per-env clock
+                    raw = ens.act(pk)
+                    if A.start_ramp_vel > 0 and j == 0:                   # bridge: reset call -> a0, straight ramp at <= ramp vel
+                        q0 = U.robot.data.joint_pos[:, U.pidx].clone()
+                        a0 = torch.max(torch.min(raw[:, :14], U._hi), U._lo)
+                        gap = (a0 - q0).abs().amax(-1)
+                        ramp_n = torch.ceil(gap / (A.start_ramp_vel / FPS) - 1e-9).long().clamp(min=1)
+                        rejected = (gap > A.max_ramp_gap) | (ramp_n > FPS)  # > max gap or longer than 1 s
+                        ramping = torch.ones_like(rejected)
                 else:
                     raw = q[:, j % nas]
             if raw is not None:
@@ -547,22 +624,41 @@ def rollout(env, U, cli, out: Path, tag: str, seed: int, ep: int | None) -> tupl
                     prev = U.robot.data.joint_pos[:, U.pidx].clone()
                     prev_raw = raw[:, :14].clone()
                 c = torch.max(torch.min(raw[:, :14], U._hi), U._lo)
+                if A.start_ramp_vel > 0:
+                    active = ~((j < ramp_n) | rejected)
+                    first = active & (j == ramp_n)                        # hand-over step: policy target vs ramp end
+                    handover = torch.where(first, (c - prev).abs().amax(-1), handover)
                 d = c - prev
                 v = d * FPS                                               # bridge order: acceleration, then velocity, then limits
                 if A.max_acc > 0:
                     v = torch.max(torch.min(v, v_prev + A.max_acc / FPS), v_prev - A.max_acc / FPS)
-                v = v.clamp(-vstep * FPS, vstep * FPS)
+                vcap = torch.full((N, 1), vstep * FPS, device=dev)
+                if A.start_ramp_vel > 0 and A.handover_frames > 0:         # hand-over speed ramp: 0.25 -> max_vel over K steps
+                    m = (j - ramp_n + 1).float().unsqueeze(-1)
+                    vcap = torch.where(m < A.handover_frames,
+                                       A.start_ramp_vel + (A.max_vel - A.start_ramp_vel) * m / A.handover_frames, vcap)
+                v = torch.max(torch.min(v, vcap), -vcap)
                 dc = torch.max(torch.min(prev + v / FPS, U._hi), U._lo) - prev
                 dmax["target_dv"] = torch.maximum(dmax["target_dv"], (dc * FPS - v_prev).abs().amax(-1))
                 v_prev = dc * FPS
                 hit = ((dc - d).abs() > 1e-7).any(-1)
+                if A.start_ramp_vel > 0:                                   # ramp target (or hold q0 when refused) overrides
+                    rt = q0 + (a0 - q0) * ((j + 1) / ramp_n.clamp(min=1).float()).clamp(max=1.0).unsqueeze(-1)
+                    rt = torch.where(rejected.unsqueeze(-1), q0, rt)
+                    dc = torch.where(active.unsqueeze(-1), dc, rt - prev)
+                    v_prev = torch.where(active.unsqueeze(-1), v_prev, dc * FPS)
+                    hit = hit & active
+                    ho_step = torch.where(first, dc.abs().amax(-1), ho_step)
+                    after = active & (j >= ramp_n) & (j < ramp_n + 30)
+                    ho_vel30 = torch.where(after, torch.maximum(ho_vel30, dc.abs().amax(-1) * FPS), ho_vel30)
                 n_clip += hit.float()
                 streak = torch.where(hit, streak + 1, torch.zeros_like(streak))
                 max_streak = torch.maximum(max_streak, streak)
                 dmax["raw"] = torch.maximum(dmax["raw"], (raw[:, :14] - prev_raw).abs().amax(-1))
                 dmax["target"] = torch.maximum(dmax["target"], dc.abs().amax(-1))
                 prev, prev_raw = prev + dc, raw[:, :14].clone()
-                lag.append(torch.nan_to_num((c - prev).abs().amax(-1)))
+                lg = torch.nan_to_num((c - prev).abs().amax(-1))
+                lag.append(lg if A.start_ramp_vel <= 0 else torch.where(active, lg, torch.zeros_like(lg)))
                 U.ext = prev
                 if D == 16 and raw.shape[1] == 16:
                     head_act.append(raw[0, 14:16].tolist())
@@ -574,6 +670,10 @@ def rollout(env, U, cli, out: Path, tag: str, seed: int, ep: int | None) -> tupl
                 dmax["measured"] = torch.maximum(dmax["measured"], dq.abs().amax(-1))
                 if v_meas_prev is not None:                               # jerkiness: change of measured velocity per step [rad/s]
                     dmax["measured_dv"] = torch.maximum(dmax["measured_dv"], ((dq - v_meas_prev) * FPS).abs().amax(-1))
+                    st_seg = (j < ramp_n + 30).long()                       # 1 = start (ramp + first 30 policy steps), 0 = pour
+                    for key, x in (("vel", dq.abs().amax(-1) * FPS), ("acc", ((dq - v_meas_prev) * FPS * FPS).abs().amax(-1))):
+                        cur = seg[key].gather(1, (1 - st_seg).unsqueeze(1)).squeeze(1)
+                        seg[key].scatter_(1, (1 - st_seg).unsqueeze(1), torch.maximum(cur, x).unsqueeze(1))
                 v_meas_prev = dq
             q_meas_prev = qm.clone()
         env.step(zero)
@@ -627,6 +727,14 @@ def rollout(env, U, cli, out: Path, tag: str, seed: int, ep: int | None) -> tupl
                   # 30 Hz arm-joint velocity and acceleration maxima (velocity = step change x 30, accel = velocity change x 30)
                   "max_vel_measured_deg_s": round(float(deg["measured"][i]) * FPS, 1), "max_acc_measured_deg_s2": round(float(deg["measured_dv"][i]) * FPS, 0),
                   "max_vel_target_deg_s": round(float(deg["target"][i]) * FPS, 1), "max_acc_target_deg_s2": round(float(deg["target_dv"][i]) * FPS, 0)})
+    sd = {k: torch.rad2deg(v).cpu().numpy() for k, v in seg.items()}
+    for i, r in enumerate(rows):
+        r.update({"ramp_steps": int(ramp_n[i]), "ramp_rejected": int(bool(rejected[i])),
+                  "handover_gap_rad": round(float(handover[i]), 4) if bool(torch.isfinite(handover[i])) else "",
+                  "handover_step_rad": round(float(ho_step[i]), 4) if bool(torch.isfinite(ho_step[i])) else "",
+                  "handover_vel30_max_rad_s": round(float(ho_vel30[i]), 3),
+                  "start_vel_max_deg_s": round(float(sd["vel"][i, 0]), 1), "start_acc_max_deg_s2": round(float(sd["acc"][i, 0]), 0),
+                  "pour_vel_max_deg_s": round(float(sd["vel"][i, 1]), 1), "pour_acc_max_deg_s2": round(float(sd["acc"][i, 1]), 0)})
     if lag:
         L = torch.stack(lag)                                              # (steps, N) rad
         lag_max, lag_p95 = L.amax(0).cpu().numpy(), torch.quantile(L, 0.95, dim=0).cpu().numpy()
@@ -730,6 +838,8 @@ def md5(p: Path) -> str:
 
 
 def main() -> None:
+    if A.temporal_ensemble != 0:
+        check_ensembler()
     if A.replay and A.mode != "open":
         raise SystemExit("--replay is an open-mode baseline")
     seeds = parse_range(A.seeds)
@@ -785,7 +895,9 @@ def main() -> None:
                        "start": "recorded state[0]" if A.mode == "open" else "tilt_now", "move_s": MOVE_S, "settle_s": SETTLE_S,
                        "hold_s": A.hold_s, "closed_s": A.closed_s, "max_s": A.max_s, "policy_hz": FPS,
                        "n_action_steps": A.n_action_steps or cli.hello["n_action_steps"], "physics": "Newton (Isaac Lab 3)",
-                       "max_vel_rad_s": A.max_vel, "max_acc_rad_s2": A.max_acc, "temporal_ensemble": A.temporal_ensemble,
+                       "max_vel_rad_s": A.max_vel, "max_acc_rad_s2": A.max_acc,
+                       "start_ramp_vel": A.start_ramp_vel, "max_ramp_gap": A.max_ramp_gap, "ramp_reset": A.ramp_reset,
+                       "handover_frames": A.handover_frames, "temporal_ensemble": A.temporal_ensemble,
                        "success_rule": "n_in_rcv == beads and not dropped and receiver not fallen at the end (env success_in_frac 1.0)"},
         "wall_s": round(time.monotonic() - t0, 1), "gpu_mib_max": max(i["gpu_mib"] for i in infos)}
     (out / "summary.json").write_text(json.dumps(summary, indent=1))
