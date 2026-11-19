@@ -482,6 +482,7 @@ def rollout(env, U, cli, out: Path, tag: str, seed: int, ep: int | None) -> tupl
     streak, max_streak = torch.zeros(N, device=dev), torch.zeros(N, device=dev)
     dmax = {k: torch.zeros(N, device=dev) for k in ("raw", "target", "measured", "measured_dv", "target_dv")}
     v_prev = torch.zeros(N, 14, device=dev)                                # published target velocity [rad/s]
+    lag = []                                                              # per step: max over arm joints |raw policy target - published|
     v_meas_prev = None
     ens = []                                                              # temporal ensembling: (step, chunk) pairs
     recd = {k: [] for k in ("q_all", "cup_r", "cup_l", "beads")} if A.record else None
@@ -561,6 +562,7 @@ def rollout(env, U, cli, out: Path, tag: str, seed: int, ep: int | None) -> tupl
                 dmax["raw"] = torch.maximum(dmax["raw"], (raw[:, :14] - prev_raw).abs().amax(-1))
                 dmax["target"] = torch.maximum(dmax["target"], dc.abs().amax(-1))
                 prev, prev_raw = prev + dc, raw[:, :14].clone()
+                lag.append(torch.nan_to_num((c - prev).abs().amax(-1)))
                 U.ext = prev
                 if D == 16 and raw.shape[1] == 16:
                     head_act.append(raw[0, 14:16].tolist())
@@ -625,6 +627,11 @@ def rollout(env, U, cli, out: Path, tag: str, seed: int, ep: int | None) -> tupl
                   # 30 Hz arm-joint velocity and acceleration maxima (velocity = step change x 30, accel = velocity change x 30)
                   "max_vel_measured_deg_s": round(float(deg["measured"][i]) * FPS, 1), "max_acc_measured_deg_s2": round(float(deg["measured_dv"][i]) * FPS, 0),
                   "max_vel_target_deg_s": round(float(deg["target"][i]) * FPS, 1), "max_acc_target_deg_s2": round(float(deg["target_dv"][i]) * FPS, 0)})
+    if lag:
+        L = torch.stack(lag)                                              # (steps, N) rad
+        lag_max, lag_p95 = L.amax(0).cpu().numpy(), torch.quantile(L, 0.95, dim=0).cpu().numpy()
+        for i, r in enumerate(rows):
+            r.update({"lag_max_rad": round(float(lag_max[i]), 4), "lag_p95_rad": round(float(lag_p95[i]), 4)})
     if recd is not None:
         save_records(out, name, U, rows, recd)
     info = {"name": name, "steps": n_pre + n_run, "max_vel": A.max_vel, "n_action_steps": nas, "temporal_ensemble": A.temporal_ensemble,
