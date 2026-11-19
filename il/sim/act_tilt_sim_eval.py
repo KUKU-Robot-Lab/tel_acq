@@ -94,6 +94,30 @@ TILT_NOW = [0.5879, -0.4043, -0.0718, 1.7017, -0.0581, -0.2657, -0.5506,
             -0.5814, 0.2908, -0.0098, 1.6084, 0.1172, 0.1432, 0.6816]
 # openarm_{left,right}_jointK (dataset) = sim {l,r}_aj_K, same sign (env ARM table; checked on the start states below)
 XYZW = float(tuple(AssetBaseCfg.InitialStateCfg().rot)[3]) == 1.0
+# Head (16-dim policies): policy value = encoder angle in rad; URDF = (-pan, +tilt) (act_tilt_bridge head_from_js, s2r head_fk_chain).
+HEAD_WIN = np.radians([[-22.9, 17.1], [-4.0, 82.0]])   # encoder window pan, tilt
+HEAD_RATE = math.radians(60.0)                          # rad/s
+HEAD_MEDIAN = np.radians([-6.7, 59.0])                  # recorded median (encoder) = 16-dim closed-loop start
+
+
+def enc_deg(tick: int) -> float:
+    return tick * 360.0 / 4095.0 - 180.0
+
+
+def head_fk(pan_enc: float, tilt_enc: float) -> np.ndarray:
+    """body_link -> head_camera link (urdf openarm_rh56f1_bi_v2_rl head_j_mount / head_j_pan (axis -z) / head_j_tilt (axis y))."""
+    def tr(x, y, z):
+        T = np.eye(4)
+        T[:3, 3] = (x, y, z)
+        return T
+
+    def rot(axis, a):
+        T, (c, s_) = np.eye(4), (math.cos(a), math.sin(a))
+        i, j = {"z": (0, 1), "y": (2, 0)}[axis]
+        T[i, i], T[i, j], T[j, i], T[j, j] = c, -s_, s_, c
+        return T
+    pu, tu = -math.radians(pan_enc), math.radians(tilt_enc)
+    return tr(0, 0, 0.75) @ tr(0.0225, 0.000034, 0.035603) @ rot("z", -pu) @ tr(0, -0.01158, 0.0304) @ rot("y", tu)
 # sRGB medians of the real head frames (val/train eps 8-33, frame 0, color masks); holders, hands, table are one black
 COLORS = {"/Object/": (43, 128, 181), "/RcvCup/": (213, 67, 16), "/Holder": (42, 45, 50), "/HCup": (42, 45, 50),
           "/Table": (42, 45, 50), "_hl_": (42, 45, 50), "/Robot/": (244, 243, 246), "/World/ground": (120, 118, 118)}
@@ -109,6 +133,19 @@ def _quat(R: np.ndarray) -> tuple:
     return (x / n, y / n, z / n, w / n) if XYZW else (w / n, x / n, y / n, z / n)
 
 
+def head_mount() -> tuple[np.ndarray, list]:
+    """T_headlink_cam from the measured static_home camera and its head ticks; check vs the derived camera pose."""
+    hc = json.loads(Path(A.headcam).read_text())
+    hp = hc["poses"]["static_home"]["head_pose"]
+    p0, t0 = enc_deg(hp["pan_tick"]), enc_deg(hp["tilt_tick"])
+    T = np.linalg.inv(head_fk(p0, t0)) @ np.array(hc["poses"]["static_home"]["T_base_cam"])
+    Tc = np.array(hc["poses"][A.cam_pose]["T_base_cam"])
+    Tm = head_fk(p0 - 2.0, t0 - 14.0) @ T                                 # static_dpan-2_dtilt-14
+    err = [round(float(np.linalg.norm(Tm[:3, 3] - Tc[:3, 3]) * 1e3), 1),
+           round(math.degrees(math.acos(np.clip((np.trace(Tm[:3, :3].T @ Tc[:3, :3]) - 1) / 2, -1, 1))), 2)]
+    return T, [round(p0 - 2.0, 2), round(t0 - 14.0, 2)] + err
+
+
 def head_cam_cfg() -> TiledCameraCfg:
     hc = json.loads(Path(A.headcam).read_text())
     T = np.array(hc["poses"][A.cam_pose]["T_base_cam"])        # opencv optical in env-local (= robot base)
@@ -119,6 +156,11 @@ def head_cam_cfg() -> TiledCameraCfg:
                                                                clipping_range=(0.01, 10.0)),
         offset=TiledCameraCfg.OffsetCfg(pos=tuple(float(v) for v in T[:3, 3]), rot=_quat(T[:3, :3]), convention="ros"),
         renderer_cfg=NewtonWarpRendererCfg())
+
+
+MOUNT_T, MOUNT_INFO = head_mount()                       # [pan_enc, tilt_enc] of the static camera, [mm, deg] check
+print(f"{TAG} head mount: static camera = head at enc pan/tilt {MOUNT_INFO[:2]} deg; FK vs derived pose {MOUNT_INFO[2]} mm "
+      f"{MOUNT_INFO[3]} deg", flush=True)
 
 
 class ActTiltEvalEnv(RhTiltEnv):
@@ -140,6 +182,13 @@ class ActTiltEvalEnv(RhTiltEnv):
         self.pidx = torch.cat([self._jid["l"], self._jid["r"]])           # policy order
         self._lo, self._hi = torch.cat([self._lo_l, self._lo_r]), torch.cat([self._hi_l, self._hi_r])
         self.q_start = torch.zeros(N, 14, device=dev)
+        jn = list(self.robot.data.joint_names)
+        self.head_ids = torch.tensor([jn.index("head_j_pan"), jn.index("head_j_tilt")], device=dev)
+        self.head_b = list(self.robot.data.body_names).index("head_camera")
+        self.head_start = torch.zeros(N, 2, device=dev)                  # URDF rad, written at reset
+        self.head_tgt, self.head_cmd = torch.zeros(N, 2, device=dev), torch.zeros(N, 2, device=dev)
+        lo, hi = torch.tensor(HEAD_WIN, device=dev, dtype=torch.float32).T
+        self.head_lo, self.head_hi = torch.stack([-hi[0], lo[1]]), torch.stack([-lo[0], hi[1]])   # URDF window
         self.ext = None                                                    # (N,14) target from the client, None = start pose
         self.slip = torch.zeros(N, dtype=torch.bool, device=dev)
         self.fell = torch.zeros(N, dtype=torch.bool, device=dev)
@@ -192,14 +241,16 @@ class ActTiltEvalEnv(RhTiltEnv):
             root[:, 7:] = 0.0
             obj.write_root_state_to_sim(root, env_ids=env_ids)
             roots[side] = root
+        q = self._pb.rows["joint_pos"][rows].to(dev).clone()                # what the parent just wrote
+        q[:, self.head_ids] = self.head_start[env_ids]
+        self.head_tgt[env_ids] = self.head_cmd[env_ids] = self.head_start[env_ids]
         if A.attach:                                                       # open both hands so the fingers do not push the cups
-            q = self._pb.rows["joint_pos"][rows].to(dev).clone()            # what the parent just wrote
             for side in "rl":                                              # RH56F1 hand_open_pose: 0 for all but thumb_1 (kept)
                 hj = [i for i, nm in enumerate(self.robot.data.joint_names) if nm.startswith(f"{side}_hj_") and "thumb_1" not in nm]
                 q[:, hj] = 0.0
                 self._hand_tgt[side][env_ids, 1:] = 0.0
-            self.robot.write_joint_state_to_sim(q, torch.zeros_like(q), env_ids=env_ids)
-            self.robot.set_joint_position_target(q, env_ids=env_ids)
+        self.robot.write_joint_state_to_sim(q, torch.zeros_like(q), env_ids=env_ids)
+        self.robot.set_joint_position_target(q, env_ids=env_ids)
         cr = roots["r"]                                                    # beads: parent layout, xy jittered per env
         loc = self._bead_off.unsqueeze(0).expand(n, K, 3).clone()
         loc[..., :2] += (torch.rand(n, K, 2, device=dev) * 2 - 1) * A.bead_jitter_mm * 1e-3
@@ -219,6 +270,27 @@ class ActTiltEvalEnv(RhTiltEnv):
                 v = v + torch.cross(w, p - self.robot.data.body_pos_w[:, b], dim=-1)
                 obj.write_root_state_to_sim(torch.cat([p, mat_to_quat(T[:, :3, :3]), v, w], -1))
         super()._apply_action()
+        step = HEAD_RATE * float(self.cfg.sim.dt)                          # neck: rate-limited toward the target
+        self.head_cmd = self.head_cmd + (self.head_tgt - self.head_cmd).clamp(-step, step)
+        self.robot.set_joint_position_target(self.head_cmd, joint_ids=self.head_ids)
+
+    def head_policy(self) -> torch.Tensor:
+        """Sim neck -> policy convention (encoder rad)."""
+        h = self.robot.data.joint_pos[:, self.head_ids]
+        return torch.stack([-h[:, 0], h[:, 1]], -1)
+
+    def set_head_target(self, a: torch.Tensor) -> None:
+        """Policy head action (encoder rad) -> URDF target inside the head window."""
+        self.head_tgt = torch.max(torch.min(torch.stack([-a[:, 0], a[:, 1]], -1), self.head_hi), self.head_lo)
+
+    def mount_head_cam(self, T_lc: torch.Tensor) -> None:
+        """Head camera = head_camera link pose x T_headlink_cam (moves with the neck)."""
+        T = torch.eye(4, device=self.device).repeat(self.num_envs, 1, 1)
+        T[:, :3, :3] = _quat_to_R(self.robot.data.body_quat_w[:, self.head_b])
+        T[:, :3, 3] = self.robot.data.body_pos_w[:, self.head_b]
+        T = T @ T_lc
+        q = mat_to_quat(T[:, :3, :3])
+        self.scene["head_cam"].set_world_poses(T[:, :3, 3], q[:, [1, 2, 3, 0]] if XYZW else q, convention="ros")
 
     def paint(self) -> None:
         import warp as wp
@@ -321,11 +393,11 @@ class PolicyClient:
 
     def episode(self, ep: int) -> tuple[np.ndarray, np.ndarray]:
         r = self.call({"episode_data": ep})
-        return tuple(np.frombuffer(r[k], dtype=np.float32).reshape(r["T"], 14) for k in ("state", "action"))
+        return tuple(np.frombuffer(r[k], dtype=np.float32).reshape(r["T"], -1) for k in ("state", "action"))
 
     def chunk(self, states: np.ndarray, **src) -> np.ndarray:
         r = self.call({"states": states.astype(np.float32).tobytes(), **src})
-        return np.frombuffer(r["chunk"], dtype=np.float32).reshape(len(states), -1, 14)
+        return np.frombuffer(r["chunk"], dtype=np.float32).reshape(len(states), -1, states.shape[1])
 
     def close(self) -> None:
         self.conn.close()
@@ -377,8 +449,15 @@ def rollout(env, U, cli, out: Path, tag: str, seed: int, ep: int | None) -> tupl
     rec_s = rec_a = None
     if ep is not None:
         rec_s, rec_a = cli.episode(ep)
+    D = int(cli.hello["state_dim"])
+    if D not in (14, 16):
+        raise SystemExit(f"{TAG} state_dim {D}")
+    # neck start (encoder rad): 16-dim open = recorded frame 0, 16-dim closed = recorded median, 14-dim = the static camera pose
+    h0 = rec_s[0, 14:16] if D == 16 and ep is not None else HEAD_MEDIAN if D == 16 else np.radians(MOUNT_INFO[:2])
+    U.head_start[:] = torch.tensor([-h0[0], h0[1]], device=dev, dtype=torch.float32)
     env.reset(seed=seed * 1000 + (ep or 0))
-    U.q_start[:] = torch.tensor(rec_s[0] if ep is not None else TILT_NOW, device=dev)
+    U.q_start[:] = torch.tensor(rec_s[0, :14] if ep is not None else TILT_NOW, device=dev)
+    head_act, T_LC = [], torch.tensor(MOUNT_T, device=dev, dtype=torch.float32)
     n_pre = round((MOVE_S + SETTLE_S) * FPS)
     n_run = len(rec_s) + round(A.hold_s * FPS) if ep is not None else round(A.closed_s * FPS)
     if A.max_s > 0:
@@ -391,7 +470,7 @@ def rollout(env, U, cli, out: Path, tag: str, seed: int, ep: int | None) -> tupl
         U.scene["front_cam"].set_world_poses_from_view(o + torch.tensor(FRONT[2], device=dev), o + torch.tensor(FRONT[3], device=dev))
         vids = {"front": Mp4(out / f"{name}_front.mp4", FRONT[0], FRONT[1]), "head": Mp4(out / f"{name}_head.mp4", 848, 480)}
     zero = torch.zeros(N, int(U.cfg.action_space), device=dev)
-    t0, q, tr, hand_q, src0 = time.monotonic(), None, {}, [], -1.0
+    t0, q, tr, hand_q, src0, fk_err = time.monotonic(), None, {}, [], -1.0, []
     start_err, nan = {}, torch.zeros(N, dtype=torch.bool, device=dev)
     for k in range(n_pre + n_run):
         j = k - n_pre
@@ -401,25 +480,41 @@ def rollout(env, U, cli, out: Path, tag: str, seed: int, ep: int | None) -> tupl
             start_err = {jn[i]: [round(float(e[i]), 3), bool(clip[i])] for i in range(14) if e[i] > 0.05}
             hand_q = U.robot.data.joint_pos[0, U._hid["r"]].tolist()
             src0 = float(U._stat["n_src"].mean())
+            hp = U.head_policy()[0].tolist()                              # sim head_camera link vs the URDF FK used for the mount
+            Tf = head_fk(math.degrees(hp[0]), math.degrees(hp[1]))
+            R0 = _quat_to_R(U.robot.data.body_quat_w[:1, U.head_b])[0].cpu().numpy()
+            p0 = (U.robot.data.body_pos_w[0, U.head_b] - U.scene.env_origins[0]).cpu().numpy()
+            fk_err = [round(float(np.linalg.norm(p0 - Tf[:3, 3]) * 1e3), 1),
+                      round(math.degrees(math.acos(np.clip((np.trace(Tf[:3, :3].T @ R0) - 1) / 2, -1, 1))), 2)]
         if j >= 0:
             if A.replay:
-                U.ext = torch.tensor(rec_a[min(j, len(rec_a) - 1)], device=dev).expand(N, 14)
+                U.ext = torch.tensor(rec_a[min(j, len(rec_a) - 1), :14], device=dev).expand(N, 14)
             elif ep is None or j < len(rec_s):                            # open: hold the last target after the recording
                 if j % nas == 0:
-                    st = np.nan_to_num(U.robot.data.joint_pos[:, U.pidx].float().cpu().numpy())   # NaN envs are flagged phys_err
+                    st = U.robot.data.joint_pos[:, U.pidx]
+                    if D == 16:                                           # open: recorded neck, closed: sim neck
+                        hs = torch.tensor(rec_s[j, 14:16], device=dev).expand(N, 2) if ep is not None else U.head_policy()
+                        st = torch.cat([st, hs], -1)
+                    st = np.nan_to_num(st.float().cpu().numpy())         # NaN envs are flagged phys_err
                     if ep is not None:
                         src = {"episode": ep, "frame": j}
                     else:
                         im = U.scene["head_cam"].data.output["rgb"][..., :3].contiguous().to(torch.uint8).cpu().numpy()
                         src = {"images": [x.tobytes() for x in im]}
                     q = torch.from_numpy(cli.chunk(st, **src).copy()).to(dev)
-                U.ext = q[:, j % nas]
+                U.ext = q[:, j % nas, :14]
+                if D == 16:
+                    head_act.append(q[0, j % nas, 14:16].tolist())
+                    if ep is None:                                        # closed: the neck follows the policy, camera moves with it
+                        U.set_head_target(q[:, j % nas, 14:16])
         env.step(zero)
         if A.colors and k < 2:                                            # the renderer overwrites shape colors on its first render
             U.paint()
         nan |= ~torch.isfinite(U.robot.data.joint_pos).all(-1)
         if A.trace:
             trace_step(U, tr)
+        if A.mode == "closed" or A.video:                               # the head camera exists
+            U.mount_head_cam(T_LC)
         for cam, v in vids.items():
             v.add(U.scene[f"{cam}_cam"].data.output["rgb"][0])
         if k % 300 == 0:
@@ -445,7 +540,8 @@ def rollout(env, U, cli, out: Path, tag: str, seed: int, ep: int | None) -> tupl
              "source_cup_slipped": int(bool(U.slip[i])), "bank_row": int(U._row[i]),
              "phys_err": int(bool(nan[i])), "attach": A.attach, "src_off": off_str(A.src_off, i), "rcv_off": off_str(A.rcv_off, i)} for i in range(N)]
     info = {"name": name, "steps": n_pre + n_run, "wall_s": round(time.monotonic() - t0, 1), "gpu_mib": gpu_mib(),
-            "start_err_rad_gt005": start_err, "hand_r_q_at_start": [round(x, 2) for x in hand_q], "src_at_start": src0, "n_phys_err": int(nan.sum()), "env0_n_in": rows[0]["n_in_rcv"], "env0_success": rows[0]["success"]}
+            "start_err_rad_gt005": start_err, "hand_r_q_at_start": [round(x, 2) for x in hand_q], "src_at_start": src0, "state_dim": D, "head_fk_err_mm_deg": fk_err, "head_start_enc_deg": np.degrees(h0).round(2).tolist(),
+            "head_act_env0_enc_deg_first_last": np.degrees(np.array(head_act)[[0, -1]]).round(1).tolist() if head_act else [], "n_phys_err": int(nan.sum()), "env0_n_in": rows[0]["n_in_rcv"], "env0_success": rows[0]["success"]}
     if ep is not None:
         info["rec_state0_minus_tilt_now"] = np.round(rec_s[0] - np.array(TILT_NOW), 3).tolist()
     print(f"{TAG} {json.dumps(info)} · rcv mean {np.mean([r['n_in_rcv'] for r in rows]):.2f}/{BEADS}", flush=True)
