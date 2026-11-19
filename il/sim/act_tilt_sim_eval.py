@@ -55,7 +55,8 @@ ap.add_argument("--bead_jitter_mm", type=float, default=1.5, help="per-env xy ji
 ap.add_argument("--headcam", default=str(HERE / "headcam_median_tilt58.json"))
 ap.add_argument("--cam_pose", default="static_dpan-2_dtilt-14")
 ap.add_argument("--video", type=int, default=1, help="mp4s (front view + head camera) of the envs in --video_envs")
-ap.add_argument("--video_envs", default="0", help="'0' or '0-7': envs to record (pick a success and a fail from envs.csv)")
+ap.add_argument("--video_envs", default="0", help="'0' or '0-7': envs whose front view is recorded")
+ap.add_argument("--head_video_envs", default="all", help="envs whose head camera is recorded ('all' or like --video_envs)")
 ap.add_argument("--trace", type=int, default=0, help="save <name>_trace.npz: cup/mouth/hand poses, joints, bead counts per step")
 ap.add_argument("--move_s", type=float, default=2.0, help="bank pose -> start pose min-jerk time")
 ap.add_argument("--attach", type=int, default=0, help="1 = both cups rigid to the palms (pose set every physics step), hands open")
@@ -102,7 +103,7 @@ TILT_NOW = [0.5879, -0.4043, -0.0718, 1.7017, -0.0581, -0.2657, -0.5506,
 # openarm_{left,right}_jointK (dataset) = sim {l,r}_aj_K, same sign (env ARM table; checked on the start states below)
 XYZW = float(tuple(AssetBaseCfg.InitialStateCfg().rot)[3]) == 1.0
 # Head (16-dim policies): policy value = encoder angle in rad; URDF = (-pan, +tilt) (act_tilt_bridge head_from_js, s2r head_fk_chain).
-HEAD_WIN = np.radians([[-22.9, 17.1], [-4.0, 82.0]])   # encoder window pan, tilt
+HEAD_WIN = np.radians([[-22.9, 17.1], [-2.0, 82.0]])   # encoder window pan, tilt (act_tilt_bridge: recorded range x s2r driver)
 HEAD_RATE = math.radians(60.0)                          # rad/s
 HEAD_MEDIAN = np.radians([-6.7, 59.0])                  # recorded median (encoder) = 16-dim closed-loop start
 
@@ -473,10 +474,10 @@ def rollout(env, U, cli, out: Path, tag: str, seed: int, ep: int | None) -> tupl
     if A.video:
         o = U.scene.env_origins
         U.scene["front_cam"].set_world_poses_from_view(o + torch.tensor(FRONT[2], device=dev), o + torch.tensor(FRONT[3], device=dev))
-        ve = parse_range(A.video_envs)
         base = name[: -len("_env0")]
-        vids = {(cam, e): Mp4(out / f"{base}_env{e}_{cam}.mp4", *((FRONT[0], FRONT[1]) if cam == "front" else (848, 480)))
-                for e in ve for cam in ("front", "head")}
+        he = list(range(N)) if A.head_video_envs == "all" else parse_range(A.head_video_envs)
+        vids = {**{("front", e): Mp4(out / f"{base}_env{e}_front.mp4", FRONT[0], FRONT[1]) for e in parse_range(A.video_envs)},
+                **{("head", e): Mp4(out / f"{base}_env{e}_head.mp4", 848, 480) for e in he}}
     zero = torch.zeros(N, int(U.cfg.action_space), device=dev)
     t0, q, tr, hand_q, src0, fk_err, jump = time.monotonic(), None, {}, [], -1.0, [], None
     start_err, nan = {}, torch.zeros(N, dtype=torch.bool, device=dev)
@@ -530,8 +531,10 @@ def rollout(env, U, cli, out: Path, tag: str, seed: int, ep: int | None) -> tupl
             trace_step(U, tr)
         if A.mode == "closed" or A.video:                               # the head camera exists
             U.mount_head_cam(T_LC)
-        for (cam, e), v in vids.items():
-            v.add(U.scene[f"{cam}_cam"].data.output["rgb"][e])
+        if vids:
+            frames = {cam: U.scene[f"{cam}_cam"].data.output["rgb"][..., :3].contiguous().cpu() for cam in ("front", "head")}
+            for (cam, e), v in vids.items():
+                v.add(frames[cam][e])
         if k % 300 == 0:
             s = U._stat
             print(f"{TAG} {name} step {k}/{n_pre + n_run} {time.monotonic() - t0:.0f} s · rcv {float(s['n_in'].mean()):.1f} "
