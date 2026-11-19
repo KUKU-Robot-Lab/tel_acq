@@ -464,7 +464,7 @@ def rollout(env, U, cli, out: Path, tag: str, seed: int, ep: int | None) -> tupl
         U.scene["front_cam"].set_world_poses_from_view(o + torch.tensor(FRONT[2], device=dev), o + torch.tensor(FRONT[3], device=dev))
         vids = {"front": Mp4(out / f"{name}_front.mp4", FRONT[0], FRONT[1]), "head": Mp4(out / f"{name}_head.mp4", 848, 480)}
     zero = torch.zeros(N, int(U.cfg.action_space), device=dev)
-    t0, q, tr, hand_q, src0, fk_err = time.monotonic(), None, {}, [], -1.0, []
+    t0, q, tr, hand_q, src0, fk_err, jump = time.monotonic(), None, {}, [], -1.0, [], None
     start_err, nan = {}, torch.zeros(N, dtype=torch.bool, device=dev)
     for k in range(n_pre + n_run):
         j = k - n_pre
@@ -501,6 +501,8 @@ def rollout(env, U, cli, out: Path, tag: str, seed: int, ep: int | None) -> tupl
                         im = U.scene["head_cam"].data.output["rgb"][..., :3].contiguous().to(torch.uint8).cpu().numpy()
                         src = {"images": [x.tobytes() for x in im]}
                     q = torch.from_numpy(cli.chunk(st, **src).copy()).to(dev)
+                    if j == 0:                                            # how far the first action jumps from the start state
+                        jump = np.degrees((q[:, 0, :14].cpu().numpy() - st[:, :14])).round(1)
                 U.ext = q[:, j % nas, :14]
                 if D == 16:
                     head_act.append(q[0, j % nas, 14:16].tolist())
@@ -542,7 +544,9 @@ def rollout(env, U, cli, out: Path, tag: str, seed: int, ep: int | None) -> tupl
              **{f"tin_{sd}_{k}": v for sd in "rl" for k, v in zip(("x_mm", "y_mm", "z_mm", "ax", "ay", "az"), tin[sd][i])}}
             for i in range(N)]
     info = {"name": name, "steps": n_pre + n_run, "wall_s": round(time.monotonic() - t0, 1), "gpu_mib": gpu_mib(),
-            "start_err_rad_gt005": start_err, "hand_r_q_at_start": [round(x, 2) for x in hand_q], "src_at_start": src0, "state_dim": D, "head_fk_err_mm_deg": fk_err, "head_start_enc_deg": np.degrees(h0).round(2).tolist(),
+            "start_err_rad_gt005": start_err, "hand_r_q_at_start": [round(x, 2) for x in hand_q], "src_at_start": src0, "state_dim": D, "head_fk_err_mm_deg": fk_err,
+            "first_action_minus_state_deg_env0": jump[0].tolist() if jump is not None else [],
+            "first_action_jump_deg_max_mean_env": float(np.abs(jump).max(1).mean()) if jump is not None else -1, "head_start_enc_deg": np.degrees(h0).round(2).tolist(),
             "head_act_env0_enc_deg_first_last": np.degrees(np.array(head_act)[[0, -1]]).round(1).tolist() if head_act else [], "n_phys_err": int(nan.sum()), "env0_n_in": rows[0]["n_in_rcv"], "env0_success": rows[0]["success"]}
     if ep is not None:
         info["rec_state0_minus_tilt_now"] = np.round(rec_s[0] - np.array(TILT_NOW), 3).tolist()
