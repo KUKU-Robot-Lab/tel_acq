@@ -72,6 +72,7 @@ ap.add_argument("--holder_cups", type=int, default=1, help="0 = empty holders (a
 ap.add_argument("--out", default="")
 ap.add_argument("--port", type=int, default=6071)
 ap.add_argument("--max_vel", type=float, default=1.0, help="rad/s per arm joint on the published target, like act_tilt_bridge (0 = off)")
+ap.add_argument("--max_acc", type=float, default=0.0, help="rad/s^2 per arm joint on the published target velocity (0 = off)")
 ap.add_argument("--n_action_steps", type=int, default=0, help="execute this many actions of each chunk (0 = the checkpoint's)")
 ap.add_argument("--temporal_ensemble", type=float, default=0.0, help="ACT temporal ensembling coeff (0 = off; e.g. 0.01, negative favors newer chunks): query every step")
 ap.add_argument("--record", type=int, default=0, help="save Kit-replay states (state_full/run/beads_track npz) of OK and FAIL envs")
@@ -479,7 +480,9 @@ def rollout(env, U, cli, out: Path, tag: str, seed: int, ep: int | None) -> tupl
     raw = prev = prev_raw = q_meas_prev = None
     n_clip = torch.zeros(N, device=dev)
     streak, max_streak = torch.zeros(N, device=dev), torch.zeros(N, device=dev)
-    dmax = {k: torch.zeros(N, device=dev) for k in ("raw", "target", "measured")}
+    dmax = {k: torch.zeros(N, device=dev) for k in ("raw", "target", "measured", "measured_dv")}
+    v_prev = torch.zeros(N, 14, device=dev)                                # published target velocity [rad/s]
+    v_meas_prev = None
     ens = []                                                              # temporal ensembling: (step, chunk) pairs
     recd = {k: [] for k in ("q_all", "cup_r", "cup_l", "beads")} if A.record else None
     name = f"{A.mode}_{tag}_" + (f"ep{ep}_" if ep is not None else "") + f"seed{seed}_env0"
@@ -544,8 +547,13 @@ def rollout(env, U, cli, out: Path, tag: str, seed: int, ep: int | None) -> tupl
                     prev_raw = raw[:, :14].clone()
                 c = torch.max(torch.min(raw[:, :14], U._hi), U._lo)
                 d = c - prev
-                dc = d.clamp(-vstep, vstep)
-                hit = (dc != d).any(-1)
+                v = d * FPS                                               # bridge order: acceleration, then velocity, then limits
+                if A.max_acc > 0:
+                    v = torch.max(torch.min(v, v_prev + A.max_acc / FPS), v_prev - A.max_acc / FPS)
+                v = v.clamp(-vstep * FPS, vstep * FPS)
+                dc = torch.max(torch.min(prev + v / FPS, U._hi), U._lo) - prev
+                v_prev = dc * FPS
+                hit = ((dc - d).abs() > 1e-7).any(-1)
                 n_clip += hit.float()
                 streak = torch.where(hit, streak + 1, torch.zeros_like(streak))
                 max_streak = torch.maximum(max_streak, streak)
@@ -559,7 +567,11 @@ def rollout(env, U, cli, out: Path, tag: str, seed: int, ep: int | None) -> tupl
                         U.set_head_target(raw[:, 14:16])
             qm = U.robot.data.joint_pos[:, U.pidx]
             if q_meas_prev is not None:
-                dmax["measured"] = torch.maximum(dmax["measured"], torch.nan_to_num((qm - q_meas_prev).abs().amax(-1)))
+                dq = torch.nan_to_num(qm - q_meas_prev)
+                dmax["measured"] = torch.maximum(dmax["measured"], dq.abs().amax(-1))
+                if v_meas_prev is not None:                               # jerkiness: change of measured velocity per step [rad/s]
+                    dmax["measured_dv"] = torch.maximum(dmax["measured_dv"], ((dq - v_meas_prev) * FPS).abs().amax(-1))
+                v_meas_prev = dq
             q_meas_prev = qm.clone()
         env.step(zero)
         if A.colors and k < 2:                                            # the renderer overwrites shape colors on its first render
@@ -607,7 +619,8 @@ def rollout(env, U, cli, out: Path, tag: str, seed: int, ep: int | None) -> tupl
     deg = {k: (torch.rad2deg(v)).cpu().numpy() for k, v in dmax.items()}
     for i, r in enumerate(rows):
         r.update({"clip_steps": int(n_clip[i]), "clip_max_streak": int(max_streak[i]), "max_dq_raw_deg": round(float(deg["raw"][i]), 2),
-                  "max_dq_target_deg": round(float(deg["target"][i]), 2), "max_dq_measured_deg": round(float(deg["measured"][i]), 2)})
+                  "max_dq_target_deg": round(float(deg["target"][i]), 2), "max_dq_measured_deg": round(float(deg["measured"][i]), 2),
+                  "max_dv_measured_deg_s": round(float(deg["measured_dv"][i]), 1)})
     if recd is not None:
         save_records(out, name, U, rows, recd)
     info = {"name": name, "steps": n_pre + n_run, "max_vel": A.max_vel, "n_action_steps": nas, "temporal_ensemble": A.temporal_ensemble,
@@ -761,7 +774,7 @@ def main() -> None:
                        "start": "recorded state[0]" if A.mode == "open" else "tilt_now", "move_s": MOVE_S, "settle_s": SETTLE_S,
                        "hold_s": A.hold_s, "closed_s": A.closed_s, "max_s": A.max_s, "policy_hz": FPS,
                        "n_action_steps": A.n_action_steps or cli.hello["n_action_steps"], "physics": "Newton (Isaac Lab 3)",
-                       "max_vel_rad_s": A.max_vel, "temporal_ensemble": A.temporal_ensemble,
+                       "max_vel_rad_s": A.max_vel, "max_acc_rad_s2": A.max_acc, "temporal_ensemble": A.temporal_ensemble,
                        "success_rule": "n_in_rcv == beads and not dropped and receiver not fallen at the end (env success_in_frac 1.0)"},
         "wall_s": round(time.monotonic() - t0, 1), "gpu_mib_max": max(i["gpu_mib"] for i in infos)}
     (out / "summary.json").write_text(json.dumps(summary, indent=1))
