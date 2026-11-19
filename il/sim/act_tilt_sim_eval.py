@@ -322,7 +322,7 @@ def main() -> None:
              else [int(s) for s in A.seeds.split(",")])
     eps = [int(e) for e in A.episodes.split(",")] if A.mode == "open" else [None]
     tag = "demo" if A.replay else Path(A.ckpt).parent.name
-    out = Path(A.out or Path.home() / f"rl_ws/il_runs/act_tilt_sim/{datetime.now():%Y%m%d_%H%M}_{A.mode}" + ("_demo" if A.replay else ""))
+    out = Path(A.out or Path.home() / f"rl_ws/il_runs/act_tilt_sim/{datetime.now():%Y%m%d_%H%M}_{A.mode}{'_demo' if A.replay else ''}")
     out.mkdir(parents=True, exist_ok=True)
     cli = PolicyClient()                                                  # before the env: the server waits 60 s for us
 
