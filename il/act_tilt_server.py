@@ -150,7 +150,7 @@ def main() -> None:
     ap.add_argument("--device", default="cuda")
     ap.add_argument("--dataset", default="", help="LeRobot root for episode requests (sim eval only)")
     ap.add_argument("--temporal-ensemble", type=float, default=0.0,
-                    help="ACT temporal ensembling coeff (e.g. 0.01): re-predict every step and average the overlapping chunks; 0 = off")
+                    help="ACT temporal ensembling coeff (e.g. 0.01, negative favors newer chunks): re-predict every step and average the overlapping chunks; 0 = off")
     args = ap.parse_args()
     key = bytes.fromhex(os.environ["ACT_TILT_AUTHKEY"])
     ppid = os.getppid()
@@ -160,7 +160,7 @@ def main() -> None:
     if pre is None or post is None:
         raise SystemExit("needs lerobot >= 0.4 pre/post processors")
     print(f"[act_server] {ptype} loaded in {time.monotonic() - t0:.1f} s from {args.ckpt}", flush=True)
-    if args.temporal_ensemble > 0:  # 11.20: chunk boundaries jump up to 10 deg/step; ensembling smooths them (ACT paper's inference)
+    if args.temporal_ensemble != 0:  # 11.20: chunk boundaries jump up to 10 deg/step; ensembling smooths them (ACT paper's inference)
         from lerobot.policies.act.modeling_act import ACTTemporalEnsembler
         policy.config.temporal_ensemble_coeff, policy.config.n_action_steps = args.temporal_ensemble, 1
         policy.temporal_ensembler = ACTTemporalEnsembler(args.temporal_ensemble, policy.config.chunk_size)
