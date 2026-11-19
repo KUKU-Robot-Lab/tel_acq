@@ -191,16 +191,6 @@ class ActTiltEvalEnv(RhTiltEnv):
         self.head_lo, self.head_hi = torch.stack([-hi[0], lo[1]]), torch.stack([-lo[0], hi[1]])   # URDF window
         self.hide_head()
 
-    def hide_head(self) -> None:
-        """The head camera sits inside the head's own meshes: drop the VISIBLE flag (render only) of the head links."""
-        import warp as wp
-        from isaaclab_newton.physics.newton_manager import NewtonManager
-        m = NewtonManager.get_model()
-        fl = m.shape_flags.numpy()
-        hit = np.array(["/Robot/head_" in str(lb) for lb in m.shape_label])
-        fl[hit] &= ~1                                                      # ShapeFlags.VISIBLE = 1 << 0
-        m.shape_flags.assign(wp.array(fl, dtype=m.shape_flags.dtype, device=m.shape_flags.device))
-        print(f"{TAG} hid {int(hit.sum())} head shapes from the cameras", flush=True)
         self.ext = None                                                    # (N,14) target from the client, None = start pose
         self.slip = torch.zeros(N, dtype=torch.bool, device=dev)
         self.fell = torch.zeros(N, dtype=torch.bool, device=dev)
@@ -303,6 +293,17 @@ class ActTiltEvalEnv(RhTiltEnv):
         T = T @ T_lc
         q = mat_to_quat(T[:, :3, :3])
         self.scene["head_cam"].set_world_poses(T[:, :3, 3], q[:, [1, 2, 3, 0]] if XYZW else q, convention="ros")
+
+    def hide_head(self) -> None:
+        """The head camera sits inside the head's own meshes: drop the VISIBLE flag (render only) of the head links."""
+        import warp as wp
+        from isaaclab_newton.physics.newton_manager import NewtonManager
+        m = NewtonManager.get_model()
+        fl = m.shape_flags.numpy()
+        hit = np.array(["/Robot/head_" in str(lb) for lb in m.shape_label])
+        fl[hit] &= ~1                                                      # ShapeFlags.VISIBLE = 1 << 0
+        m.shape_flags.assign(wp.array(fl, dtype=m.shape_flags.dtype, device=m.shape_flags.device))
+        print(f"{TAG} hid {int(hit.sum())} head shapes from the cameras", flush=True)
 
     def paint(self) -> None:
         import warp as wp
