@@ -54,7 +54,8 @@ ap.add_argument("--max_s", type=float, default=0.0, help="smoke: cap the policy 
 ap.add_argument("--bead_jitter_mm", type=float, default=1.5, help="per-env xy jitter of each bead's start (min gap stays > 11 mm)")
 ap.add_argument("--headcam", default=str(HERE / "headcam_median_tilt58.json"))
 ap.add_argument("--cam_pose", default="static_dpan-2_dtilt-14")
-ap.add_argument("--video", type=int, default=1, help="mp4 of env 0: front view + head camera")
+ap.add_argument("--video", type=int, default=1, help="mp4s (front view + head camera) of the envs in --video_envs")
+ap.add_argument("--video_envs", default="0", help="'0' or '0-7': envs to record (pick a success and a fail from envs.csv)")
 ap.add_argument("--trace", type=int, default=0, help="save <name>_trace.npz: cup/mouth/hand poses, joints, bead counts per step")
 ap.add_argument("--move_s", type=float, default=2.0, help="bank pose -> start pose min-jerk time")
 ap.add_argument("--attach", type=int, default=0, help="1 = both cups rigid to the palms (pose set every physics step), hands open")
@@ -462,7 +463,10 @@ def rollout(env, U, cli, out: Path, tag: str, seed: int, ep: int | None) -> tupl
     if A.video:
         o = U.scene.env_origins
         U.scene["front_cam"].set_world_poses_from_view(o + torch.tensor(FRONT[2], device=dev), o + torch.tensor(FRONT[3], device=dev))
-        vids = {"front": Mp4(out / f"{name}_front.mp4", FRONT[0], FRONT[1]), "head": Mp4(out / f"{name}_head.mp4", 848, 480)}
+        ve = parse_range(A.video_envs)
+        base = name[: -len("_env0")]
+        vids = {(cam, e): Mp4(out / f"{base}_env{e}_{cam}.mp4", *((FRONT[0], FRONT[1]) if cam == "front" else (848, 480)))
+                for e in ve for cam in ("front", "head")}
     zero = torch.zeros(N, int(U.cfg.action_space), device=dev)
     t0, q, tr, hand_q, src0, fk_err, jump = time.monotonic(), None, {}, [], -1.0, [], None
     start_err, nan = {}, torch.zeros(N, dtype=torch.bool, device=dev)
@@ -516,8 +520,8 @@ def rollout(env, U, cli, out: Path, tag: str, seed: int, ep: int | None) -> tupl
             trace_step(U, tr)
         if A.mode == "closed" or A.video:                               # the head camera exists
             U.mount_head_cam(T_LC)
-        for cam, v in vids.items():
-            v.add(U.scene[f"{cam}_cam"].data.output["rgb"][0])
+        for (cam, e), v in vids.items():
+            v.add(U.scene[f"{cam}_cam"].data.output["rgb"][e])
         if k % 300 == 0:
             s = U._stat
             print(f"{TAG} {name} step {k}/{n_pre + n_run} {time.monotonic() - t0:.0f} s · rcv {float(s['n_in'].mean()):.1f} "
@@ -554,6 +558,13 @@ def rollout(env, U, cli, out: Path, tag: str, seed: int, ep: int | None) -> tupl
     return rows, info
 
 
+def parse_range(spec: str) -> list[int]:
+    if "-" in spec:
+        a, b = spec.split("-")
+        return list(range(int(a), int(b) + 1))
+    return [int(x) for x in spec.split(",")]
+
+
 def off_str(spec: str, i: int) -> str:
     e = [x for x in spec.split(";") if x.strip()]
     return e[i % len(e)] if e else ""
@@ -574,6 +585,31 @@ def summarize(rows: list[dict]) -> dict:
     return out
 
 
+def write_readme(out: Path, summary: dict, rows: list[dict]) -> None:
+    """Plain conditions + results + which recorded env videos succeeded (env rule: all beads in the receiver)."""
+    c, r = summary["conditions"], summary["result"]
+    vid = sorted({(int(x.name.split("_env")[1].split("_")[0]), x.name.split("_env")[0]) for x in out.glob("*_env*_front.mp4")})
+    ok = {(int(x["env"]), x["mode"], x["seed"], x["episode"]): x for x in rows}
+    lines = [f"# ACT tilt sim eval: {summary['mode']}{' (demo replay)' if summary['replay_demo'] else ''}", "",
+             f"- physics: {c['physics']}, task {c['task']}, hdgp {c['hdgp_head']}",
+             f"- ckpt: {c['ckpt']} (step {c['ckpt_step']}, md5 {c['ckpt_md5']}), state/action dim {c.get('state_dim')}",
+             f"- beads: {c['beads']} x {c['bead_d_m'] * 1e3:.0f} mm, jitter {c['bead_jitter_mm']} mm; envs {c['num_envs']}; seeds {c['seeds']}; episodes {c['episodes']}",
+             f"- cups: {c['cups']}",
+             f"- start: {c['start']} (move {c['move_s']} s + settle {c['settle_s']} s); camera: {c['camera']}; colors {c['colors']}; holder cups {c['holder_cups']}",
+             f"- success rule: {c['success_rule']}", "",
+             f"## Result: received {r['all']['rcv_mean']:.2f}/{c['beads']} mean, success {r['all']['success']:.3f}, "
+             f"lost {r['all']['lost_mean']:.2f}, left in source {r['all']['src_mean']:.2f} (n {r['all']['n']}; without phys_err "
+             f"{r['no_phys_err']['rcv_mean']:.2f}, n {r['no_phys_err']['n']})",
+             f"- by seed: {json.dumps({k: v['rcv_mean'] for k, v in r['by_seed'].items()})}",
+             f"- by episode: {json.dumps({k: v['rcv_mean'] for k, v in r['by_episode'].items()})}", "", "## Videos (front + head per env)"]
+    for e, stem in vid:
+        hit = [x for (ee, _, sd, ep), x in ok.items() if ee == e and f"seed{sd}" in stem and (ep == -1 or f"ep{ep}_" in stem)]
+        x = hit[0] if hit else None
+        lines.append(f"- {stem}_env{e}_*.mp4: " + (f"{'SUCCESS' if x['success'] else 'FAIL'} {x['n_in_rcv']}/{x['beads_total']} "
+                                                    f"(bank row {x['bank_row']})" if x else "?"))
+    (out / "README.md").write_text("\n".join(lines) + "\n")
+
+
 def md5(p: Path) -> str:
     h = hashlib.md5()
     with open(p, "rb") as f:
@@ -585,8 +621,7 @@ def md5(p: Path) -> str:
 def main() -> None:
     if A.replay and A.mode != "open":
         raise SystemExit("--replay is an open-mode baseline")
-    seeds = (list(range(int(A.seeds.split("-")[0]), int(A.seeds.split("-")[1]) + 1)) if "-" in A.seeds
-             else [int(s) for s in A.seeds.split(",")])
+    seeds = parse_range(A.seeds)
     eps = [int(e) for e in A.episodes.split(",")] if A.mode == "open" else [None]
     tag = "demo" if A.replay else Path(A.ckpt).parent.name
     out = Path(A.out or Path.home() / f"rl_ws/il_runs/act_tilt_sim/{datetime.now():%Y%m%d_%H%M}_{A.mode}{'_demo' if A.replay else ''}")
@@ -627,7 +662,10 @@ def main() -> None:
     summary = {
         "mode": A.mode, "replay_demo": A.replay, "result": summarize(rows), "rollouts": infos,
         "conditions": {"ckpt": str(ck), "ckpt_md5": md5(ck / "model.safetensors"), "ckpt_step": ck.parent.name,
-                       "bead_d_m": BEAD_D, "beads": BEADS, "bead_jitter_mm": A.bead_jitter_mm, "num_envs": U.num_envs,
+                       "bead_d_m": BEAD_D, "beads": BEADS, "state_dim": int(cli.hello["state_dim"]),
+                       "cups": (f"rigid to the palms, T_in = bank + offsets src '{A.src_off}' rcv '{A.rcv_off}'" if A.attach
+                                else "grasped by the fingers from a random rcg04 bank row per env (env reset)"),
+                       "colors": A.colors, "holder_cups": A.holder_cups, "closed_start": A.closed_start, "bead_jitter_mm": A.bead_jitter_mm, "num_envs": U.num_envs,
                        "seeds": seeds, "episodes": eps, "hdgp_head": hdgp_head, "task": "open-rh_r_tilt (subclass)",
                        "src_usd": cfg.src_usd, "rcv_usd": cfg.rcv_usd, "bank": cfg.tilt_bank_path,
                        "camera": {"file": A.headcam, "pose": A.cam_pose, "renderer": "NewtonWarpRenderer"},
@@ -637,6 +675,7 @@ def main() -> None:
                        "success_rule": "n_in_rcv == beads and not dropped and receiver not fallen at the end (env success_in_frac 1.0)"},
         "wall_s": round(time.monotonic() - t0, 1), "gpu_mib_max": max(i["gpu_mib"] for i in infos)}
     (out / "summary.json").write_text(json.dumps(summary, indent=1))
+    write_readme(out, summary, rows)
     print(f"{TAG} {json.dumps(summary['result']['all'])} · {out}", flush=True)
     cli.close()
     env.close()
