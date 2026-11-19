@@ -56,6 +56,12 @@ ap.add_argument("--cam_pose", default="static_dpan-2_dtilt-14")
 ap.add_argument("--video", type=int, default=1, help="mp4 of env 0: front view + head camera")
 ap.add_argument("--trace", type=int, default=0, help="save <name>_trace.npz: cup/mouth/hand poses, joints, bead counts per step")
 ap.add_argument("--move_s", type=float, default=2.0, help="bank pose -> start pose min-jerk time")
+ap.add_argument("--attach", type=int, default=0, help="1 = both cups rigid to the palms (pose set every physics step), hands open")
+ap.add_argument("--src_off", default="", help="attach: source cup offsets from the bank T_in 'du,da,tv,tu;...' (mm away from the palm, "
+                "mm along the cup axis, deg about v = a x u, deg about u); env i gets entry i %% len")
+ap.add_argument("--rcv_off", default="", help="attach: same for the receiver cup (left hand)")
+ap.add_argument("--colors", type=int, default=0, help="paint shapes with the real head-camera colors")
+ap.add_argument("--holder_cups", type=int, default=1, help="0 = empty holders (as in the demos)")
 ap.add_argument("--out", default="")
 ap.add_argument("--port", type=int, default=6071)
 ap.add_argument("--lerobot_py", default=next((p for p in (Path.home() / "rl_ws/venvs/lerobot_il/bin/python",
@@ -76,8 +82,8 @@ from isaaclab.assets import AssetBaseCfg  # noqa: E402
 from isaaclab.sensors import TiledCameraCfg  # noqa: E402
 from isaaclab_newton.renderers import NewtonWarpRendererCfg  # noqa: E402
 from isaaclab_tasks.utils import resolve_task_config  # noqa: E402
-from openarm.agnostic.modules.simcompat.mathx import quat_apply  # noqa: E402
-from openarm.agnostic.tasks.rh_tilt_r.rh_tilt_env import RhTiltEnv, _minjerk  # noqa: E402
+from openarm.agnostic.modules.simcompat.mathx import quat_apply, quat_mul  # noqa: E402
+from openarm.agnostic.tasks.rh_tilt_r.rh_tilt_env import RhTiltEnv, _minjerk, _quat_to_R  # noqa: E402
 
 TAG = "[act_sim]"
 FPS = 30
@@ -88,6 +94,9 @@ TILT_NOW = [0.5879, -0.4043, -0.0718, 1.7017, -0.0581, -0.2657, -0.5506,
             -0.5814, 0.2908, -0.0098, 1.6084, 0.1172, 0.1432, 0.6816]
 # openarm_{left,right}_jointK (dataset) = sim {l,r}_aj_K, same sign (env ARM table; checked on the start states below)
 XYZW = float(tuple(AssetBaseCfg.InitialStateCfg().rot)[3]) == 1.0
+# sRGB medians of the real head frames (val/train eps 8-33, frame 0, color masks); holders, hands, table are one black
+COLORS = {"/Object/": (43, 128, 181), "/RcvCup/": (213, 67, 16), "/Holder": (42, 45, 50), "/HCup": (42, 45, 50),
+          "/Table": (42, 45, 50), "_hl_": (42, 45, 50), "/Robot/": (244, 243, 246), "/World/ground": (120, 118, 118)}
 FRONT = (640, 480, (1.35, 0.0, 0.95), (0.30, 0.0, 0.30))   # w, h, eye, target (env-local), as the arm4090 sim_server
 
 
@@ -134,6 +143,11 @@ class ActTiltEvalEnv(RhTiltEnv):
         self.ext = None                                                    # (N,14) target from the client, None = start pose
         self.slip = torch.zeros(N, dtype=torch.bool, device=dev)
         self.fell = torch.zeros(N, dtype=torch.bool, device=dev)
+        self.off = {s: parse_off(spec, N, dev) for s, spec in (("r", A.src_off), ("l", A.rcv_off))}
+        if any(v is not None for v in self.off.values()) and not A.attach:
+            raise SystemExit(f"{TAG} --src_off/--rcv_off need --attach 1")
+        self.tin_att = {s: torch.eye(4, device=dev).repeat(N, 1, 1) for s in "rl"}   # attach: cup pose in the palm
+        check_regrasp(dev)
 
     def _teach_at(self, side: str, s: torch.Tensor) -> torch.Tensor:
         if not hasattr(self, "q_start"):
@@ -159,16 +173,122 @@ class ActTiltEvalEnv(RhTiltEnv):
         self.ext = None
         self.slip[env_ids] = False
         self.fell[env_ids] = False
-        if A.bead_jitter_mm > 0:                                           # same layout as the parent, xy jittered per env
-            n, K, dev = len(env_ids), int(self.cfg.n_beads), self.device
-            cr = self._pb.rows["cup_r_root"][self._row[env_ids]].to(dev)
-            loc = self._bead_off.unsqueeze(0).expand(n, K, 3).clone()
-            loc[..., :2] += (torch.rand(n, K, 2, device=dev) * 2 - 1) * A.bead_jitter_mm * 1e-3
-            off = quat_apply(cr[:, 3:7].unsqueeze(1).expand(n, K, 4).reshape(-1, 4), loc.reshape(-1, 3)).reshape(n, K, 3)
-            bs = torch.zeros(n, K, 13, device=dev)
-            bs[..., :3] = (cr[:, :3] + self.scene.env_origins[env_ids]).unsqueeze(1) + off
-            bs[..., 3] = 1.0
-            self.pbeads.write_object_state_to_sim(bs, env_ids=env_ids)
+        n, K, dev = len(env_ids), int(self.cfg.n_beads), self.device
+        org, rows = self.scene.env_origins[env_ids], self._row[env_ids]
+        roots = {}
+        for side, obj, key in (("r", self.cup, "cup_r_root"), ("l", self.rcv, "cup_l_root")):
+            root = self._pb.rows[key][rows].to(dev).clone()                # bank cup pose (wxyz), shaker_c origin for "l"
+            root[:, :3] += org
+            if A.attach:
+                Tb, Ti = pose_T(root), self._T_in[side][env_ids]
+                if self.off[side] is not None:
+                    root[:, :7] = regrasp(root[:, :7], Ti, self.off[side][env_ids])
+                # palm = Tb inv(Ti) stays where the bank put it; the cup moves to root
+                self.tin_att[side][env_ids] = Ti @ torch.linalg.inv(Tb) @ pose_T(root)
+            if side == "l":
+                root[:, :3] += float(self.cfg.rcv_z_off) * _quat_to_R(root[:, 3:7])[:, :, 2]
+                if A.attach:
+                    self.tin_att["l"][env_ids, :3, 3] += float(self.cfg.rcv_z_off) * self.tin_att["l"][env_ids, :3, 2]
+            root[:, 7:] = 0.0
+            obj.write_root_state_to_sim(root, env_ids=env_ids)
+            roots[side] = root
+        if A.attach:                                                       # open both hands so the fingers do not push the cups
+            q = self._pb.rows["joint_pos"][rows].to(dev).clone()            # what the parent just wrote
+            lo = self.robot.data.soft_joint_pos_limits[env_ids][..., 0]
+            for side in "rl":
+                hj = [i for i, nm in enumerate(self.robot.data.joint_names) if nm.startswith(f"{side}_hj_") and "thumb_1" not in nm]
+                q[:, hj] = lo[:, hj]
+                self._hand_tgt[side][env_ids, 1:] = lo[:, self._hid[side][1:]]
+            self.robot.write_joint_state_to_sim(q, torch.zeros_like(q), env_ids=env_ids)
+            self.robot.set_joint_position_target(q, env_ids=env_ids)
+        cr = roots["r"]                                                    # beads: parent layout, xy jittered per env
+        loc = self._bead_off.unsqueeze(0).expand(n, K, 3).clone()
+        loc[..., :2] += (torch.rand(n, K, 2, device=dev) * 2 - 1) * A.bead_jitter_mm * 1e-3
+        off = quat_apply(cr[:, 3:7].unsqueeze(1).expand(n, K, 4).reshape(-1, 4), loc.reshape(-1, 3)).reshape(n, K, 3)
+        bs = torch.zeros(n, K, 13, device=dev)
+        bs[..., :3] = cr[:, :3].unsqueeze(1) + off
+        bs[..., 3] = 1.0
+        self.pbeads.write_object_state_to_sim(bs, env_ids=env_ids)
+
+    def _apply_action(self) -> None:
+        if A.attach:                                                       # every physics step: cup = palm x T_in, palm velocity
+            for side, obj in (("r", self.cup), ("l", self.rcv)):
+                b = self._palm_b[side]
+                T = self._palm_T(side) @ self.tin_att[side]
+                v, w = self.robot.data.body_lin_vel_w[:, b], self.robot.data.body_ang_vel_w[:, b]
+                p = T[:, :3, 3]
+                v = v + torch.cross(w, p - self.robot.data.body_pos_w[:, b], dim=-1)
+                obj.write_root_state_to_sim(torch.cat([p, mat_to_quat(T[:, :3, :3]), v, w], -1))
+        super()._apply_action()
+
+    def paint(self) -> None:
+        import warp as wp
+        from isaaclab_newton.physics.newton_manager import NewtonManager
+        m = NewtonManager.get_model()
+        col = m.shape_color.numpy()
+        for i, lb in enumerate(m.shape_label):
+            hit = next((c for k, c in COLORS.items() if k in str(lb)), None)
+            if hit is not None:
+                col[i] = np.array(hit) / 255.0
+        m.shape_color.assign(wp.array(col, dtype=wp.vec3f, device=m.shape_color.device))
+
+
+def parse_off(spec: str, N: int, dev) -> torch.Tensor | None:
+    """'du,da,tv,tu;...' (mm, mm, deg, deg) -> (N,4) in m / rad, envs cycling through the entries."""
+    if not spec:
+        return None
+    o = torch.tensor([[float(x) for x in e.split(",")] for e in spec.split(";") if e.strip()], device=dev)
+    if o.shape[1] != 4:
+        raise SystemExit(f"{TAG} offset entries need 4 numbers: {spec}")
+    o = o * torch.tensor([1e-3, 1e-3, math.pi / 180, math.pi / 180], device=dev)
+    return o[torch.arange(N, device=dev) % len(o)]
+
+
+def pose_T(pq: torch.Tensor) -> torch.Tensor:
+    T = torch.eye(4, device=pq.device).repeat(len(pq), 1, 1)
+    T[:, :3, :3], T[:, :3, 3] = _quat_to_R(pq[:, 3:7]), pq[:, :3]
+    return T
+
+
+def mat_to_quat(R: torch.Tensor) -> torch.Tensor:
+    """(N,3,3) -> (N,4) wxyz (the env's quaternion order)."""
+    d = torch.stack([1 + R[:, 0, 0] + R[:, 1, 1] + R[:, 2, 2], 1 + R[:, 0, 0] - R[:, 1, 1] - R[:, 2, 2],
+                     1 - R[:, 0, 0] + R[:, 1, 1] - R[:, 2, 2], 1 - R[:, 0, 0] - R[:, 1, 1] + R[:, 2, 2]], -1)
+    q = d.clamp(min=0).sqrt() / 2
+    q[:, 1] = torch.copysign(q[:, 1], R[:, 2, 1] - R[:, 1, 2])
+    q[:, 2] = torch.copysign(q[:, 2], R[:, 0, 2] - R[:, 2, 0])
+    q[:, 3] = torch.copysign(q[:, 3], R[:, 1, 0] - R[:, 0, 1])
+    return q / q.norm(dim=-1, keepdim=True)
+
+
+def check_regrasp(dev) -> None:
+    """Self-check: zero offset = same pose; du moves the cup radially away from the palm; da along its axis."""
+    T = torch.eye(4, device=dev).unsqueeze(0)
+    T[0, :3, 3] = torch.tensor([0.05, 0.01, 0.02], device=dev)            # cup 50 mm in front of the palm
+    pq = torch.tensor([[0.3, 0.1, 0.5, 1.0, 0.0, 0.0, 0.0]], device=dev)   # palm = world rotation (cup R = I)
+    assert torch.allclose(regrasp(pq, T, torch.zeros(1, 4, device=dev)), pq, atol=1e-6)
+    m = regrasp(pq, T, torch.tensor([[0.03, 0.02, 0.0, 0.0]], device=dev))
+    assert torch.allclose(m[0, :3] - pq[0, :3], torch.tensor([0.03 * 0.05 / math.hypot(0.05, 0.01), 0.03 * 0.01 / math.hypot(0.05, 0.01), 0.02], device=dev), atol=1e-6)
+    r = regrasp(pq, T, torch.tensor([[0.0, 0.0, 0.3, 0.0]], device=dev))
+    assert abs(float(_quat_to_R(r[:, 3:7])[0, 2, 2]) - math.cos(0.3)) < 1e-5 and torch.allclose(r[0, :3], pq[0, :3])
+    assert torch.allclose(_quat_to_R(mat_to_quat(_quat_to_R(r[:, 3:7]))), _quat_to_R(r[:, 3:7]), atol=1e-5)
+
+
+def regrasp(pq: torch.Tensor, T_in: torch.Tensor, off: torch.Tensor) -> torch.Tensor:
+    """Cup pose (pos, quat wxyz) moved in its grasp frame: u = palm -> cup axis (radial), a = cup axis, v = a x u.
+    Translation du*u + da*a, then rotations tv about v and tu about u through the cup origin."""
+    p, R = pq[:, :3], _quat_to_R(pq[:, 3:7])
+    Rp = R @ T_in[:, :3, :3].transpose(1, 2)                               # palm orientation
+    w = (Rp @ T_in[:, :3, 3:4]).squeeze(-1)                                # palm -> cup origin, world
+    a = R[:, :, 2]
+    u = w - (w * a).sum(-1, keepdim=True) * a
+    u = u / u.norm(dim=-1, keepdim=True).clamp(min=1e-6)
+    v = torch.cross(a, u, dim=-1)
+
+    def aa(ax, th):
+        return torch.cat([torch.cos(th / 2).unsqueeze(-1), torch.sin(th / 2).unsqueeze(-1) * ax], -1)
+    q = quat_mul(aa(v, off[:, 2]), quat_mul(aa(u, off[:, 3]), pq[:, 3:7]))
+    return torch.cat([p + off[:, :1] * u + off[:, 1:2] * a, q], -1)
 
 
 class PolicyClient:
@@ -294,6 +414,8 @@ def rollout(env, U, cli, out: Path, tag: str, seed: int, ep: int | None) -> tupl
                     q = torch.from_numpy(cli.chunk(st, **src).copy()).to(dev)
                 U.ext = q[:, j % nas]
         env.step(zero)
+        if A.colors and k < 2:                                            # the renderer overwrites shape colors on its first render
+            U.paint()
         nan |= ~torch.isfinite(U.robot.data.joint_pos).all(-1)
         if A.trace:
             trace_step(U, tr)
@@ -320,13 +442,18 @@ def rollout(env, U, cli, out: Path, tag: str, seed: int, ep: int | None) -> tupl
              "beads_total": BEADS, "bead_d_mm": BEAD_D * 1e3, "success": int(bool(ok[i]) and int(s["n_in"][i]) >= BEADS),
              "receiver_upright": int(not bool(U._rcv_fell[i])), "receiver_fell_any": int(bool(U.fell[i])),
              "source_cup_slipped": int(bool(U.slip[i])), "bank_row": int(U._row[i]),
-             "phys_err": int(bool(nan[i]))} for i in range(N)]
+             "phys_err": int(bool(nan[i])), "attach": A.attach, "src_off": off_str(A.src_off, i), "rcv_off": off_str(A.rcv_off, i)} for i in range(N)]
     info = {"name": name, "steps": n_pre + n_run, "wall_s": round(time.monotonic() - t0, 1), "gpu_mib": gpu_mib(),
             "start_err_rad_gt005": start_err, "n_phys_err": int(nan.sum()), "env0_n_in": rows[0]["n_in_rcv"], "env0_success": rows[0]["success"]}
     if ep is not None:
         info["rec_state0_minus_tilt_now"] = np.round(rec_s[0] - np.array(TILT_NOW), 3).tolist()
     print(f"{TAG} {json.dumps(info)} · rcv mean {np.mean([r['n_in_rcv'] for r in rows]):.2f}/{BEADS}", flush=True)
     return rows, info
+
+
+def off_str(spec: str, i: int) -> str:
+    e = [x for x in spec.split(";") if x.strip()]
+    return e[i % len(e)] if e else ""
 
 
 def summarize(rows: list[dict]) -> dict:
@@ -336,7 +463,7 @@ def summarize(rows: list[dict]) -> dict:
                 "success": round(np.mean([r["success"] for r in rs]), 3), "lost_mean": round(np.mean([r["n_lost"] for r in rs]), 3),
                 "src_mean": round(np.mean([r["n_in_src"] for r in rs]), 3)}
     out = {"all": stats(rows), "no_phys_err": stats([r for r in rows if not r["phys_err"]] or rows)}
-    for key in ("seed", "episode"):
+    for key in ("seed", "episode", "src_off", "rcv_off"):
         g = {v: stats([r for r in rows if r[key] == v]) for v in sorted({r[key] for r in rows})}
         out[f"by_{key}"] = g
         m = [v["rcv_mean"] for v in g.values()]
@@ -368,6 +495,8 @@ def main() -> None:
     cfg.ctrl_ticks = 2                                                    # env step = 30 Hz policy step = 2 x 60 Hz ticks
     cfg.bead_d, cfg.n_beads = BEAD_D, BEADS
     cfg.episode_length_s = 1e4
+    if not A.holder_cups:
+        cfg.holder_cup_usd = ""
     sim_app.start_physics(app_launcher, cfg)
     gym.register(id="act_tilt_sim_eval", entry_point=ActTiltEvalEnv, disable_env_checker=True)
     env = gym.make("act_tilt_sim_eval", cfg=cfg)
