@@ -232,6 +232,7 @@ def gpu_mib() -> int:
 
 def rollout(env, U, cli, out: Path, tag: str, seed: int, ep: int | None) -> tuple[list[dict], dict]:
     N, dev = U.num_envs, U.device
+    jn = [U.robot.data.joint_names[i] for i in U.pidx.tolist()]
     rec_s = rec_a = None
     if ep is not None:
         rec_s, rec_a = cli.episode(ep)
@@ -250,17 +251,19 @@ def rollout(env, U, cli, out: Path, tag: str, seed: int, ep: int | None) -> tupl
         vids = {"front": Mp4(out / f"{name}_front.mp4", FRONT[0], FRONT[1]), "head": Mp4(out / f"{name}_head.mp4", 848, 480)}
     zero = torch.zeros(N, int(U.cfg.action_space), device=dev)
     t0, q = time.monotonic(), None
-    start_err = 0.0
+    start_err, nan = {}, torch.zeros(N, dtype=torch.bool, device=dev)
     for k in range(n_pre + n_run):
         j = k - n_pre
-        if j == 0:
-            start_err = float((U.robot.data.joint_pos[:, U.pidx] - U.q_start).abs().max())
+        if j == 0:                                                        # joints that did not reach the start pose
+            e = (U.robot.data.joint_pos[:, U.pidx] - U.q_start).abs().amax(0)
+            clip = (U.q_start[0] < U._lo) | (U.q_start[0] > U._hi)
+            start_err = {jn[i]: [round(float(e[i]), 3), bool(clip[i])] for i in range(14) if e[i] > 0.05}
         if j >= 0:
             if A.replay:
                 U.ext = torch.tensor(rec_a[min(j, len(rec_a) - 1)], device=dev).expand(N, 14)
             elif ep is None or j < len(rec_s):                            # open: hold the last target after the recording
                 if j % nas == 0:
-                    st = U.robot.data.joint_pos[:, U.pidx].float().cpu().numpy()
+                    st = np.nan_to_num(U.robot.data.joint_pos[:, U.pidx].float().cpu().numpy())   # NaN envs are flagged phys_err
                     if ep is not None:
                         src = {"episode": ep, "frame": j}
                     else:
@@ -269,6 +272,7 @@ def rollout(env, U, cli, out: Path, tag: str, seed: int, ep: int | None) -> tupl
                     q = torch.from_numpy(cli.chunk(st, **src).copy()).to(dev)
                 U.ext = q[:, j % nas]
         env.step(zero)
+        nan |= ~torch.isfinite(U.robot.data.joint_pos).all(-1)
         for cam, v in vids.items():
             v.add(U.scene[f"{cam}_cam"].data.output["rgb"][0])
         if k % 300 == 0:
@@ -283,9 +287,10 @@ def rollout(env, U, cli, out: Path, tag: str, seed: int, ep: int | None) -> tupl
              "n_in_rcv": int(s["n_in"][i]), "n_in_src": int(s["n_src"][i]), "n_lost": int(s["n_lost"][i]),
              "beads_total": BEADS, "bead_d_mm": BEAD_D * 1e3, "success": int(bool(ok[i]) and int(s["n_in"][i]) >= BEADS),
              "receiver_upright": int(not bool(U._rcv_fell[i])), "receiver_fell_any": int(bool(U.fell[i])),
-             "source_cup_slipped": int(bool(U.slip[i])), "bank_row": int(U._row[i])} for i in range(N)]
+             "source_cup_slipped": int(bool(U.slip[i])), "bank_row": int(U._row[i]),
+             "phys_err": int(bool(nan[i]))} for i in range(N)]
     info = {"name": name, "steps": n_pre + n_run, "wall_s": round(time.monotonic() - t0, 1), "gpu_mib": gpu_mib(),
-            "start_err_rad": round(start_err, 4), "env0_n_in": rows[0]["n_in_rcv"], "env0_success": rows[0]["success"]}
+            "start_err_rad_gt005": start_err, "n_phys_err": int(nan.sum()), "env0_n_in": rows[0]["n_in_rcv"], "env0_success": rows[0]["success"]}
     if ep is not None:
         info["rec_state0_minus_tilt_now"] = np.round(rec_s[0] - np.array(TILT_NOW), 3).tolist()
     print(f"{TAG} {json.dumps(info)} · rcv mean {np.mean([r['n_in_rcv'] for r in rows]):.2f}/{BEADS}", flush=True)
@@ -298,7 +303,7 @@ def summarize(rows: list[dict]) -> dict:
         return {"n": len(rs), "rcv_mean": round(x.mean(), 3), "rcv_std_env": round(x.std(), 3),
                 "success": round(np.mean([r["success"] for r in rs]), 3), "lost_mean": round(np.mean([r["n_lost"] for r in rs]), 3),
                 "src_mean": round(np.mean([r["n_in_src"] for r in rs]), 3)}
-    out = {"all": stats(rows)}
+    out = {"all": stats(rows), "no_phys_err": stats([r for r in rows if not r["phys_err"]] or rows)}
     for key in ("seed", "episode"):
         g = {v: stats([r for r in rows if r[key] == v]) for v in sorted({r[key] for r in rows})}
         out[f"by_{key}"] = g
