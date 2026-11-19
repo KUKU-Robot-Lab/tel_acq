@@ -1,0 +1,108 @@
+# LeRobot 데이터셋 계약 — OpenArm 양팔 + Inspire RH56F1 L/R, 수집 코드 KUKU-Robot-Lab/motion_acq
+#
+# 이 파일이 "수집 = 학습 = 시뮬 평가" 세 단계가 공유하는 단일 기준이다.
+# check_dataset.py 는 merge_policy_features.py 를 거친 **학습용 데이터셋**을 이 파일과 대조한다.
+#
+# 근거: motion_acq@01dc218 (2026-10-12)
+#   configs/stations/arm4090.yaml (RH56F1 장착 스테이션, fps 30, 머리 카메라 848x480)
+#   src/motion_acq/sidecar.py (손·목 키), dataset/canonical.py (팔 이름 "<joint>.pos")
+#   pyproject: lerobot[feetech]==0.5.1 → 데이터셋 포맷 v3.0
+# 상태: 실제 녹화본으로 확인 전. 다르면 데이터가 아니라 이 파일을 실제에 맞춘다.
+
+version: 0.2
+
+dataset:
+  repo_id: TBD                 # teleop-record --repo-id 값
+  fps: 30                      # arm4090 recording.fps
+  robot_type: TBD              # info.json robot_type (openarm_rh56f1 예상)
+  # 과제 확정(사수): 두 컵을 각각 잡고 → 한쪽에서 다른 쪽으로 붓기 → 제자리에 멈추기
+  task_string: "TBD"           # teleop-record --task 값
+
+# --- 원본(motion_acq) 키 → 학습 키 ------------------------------------------------
+# 원본은 팔/손/목이 다른 키다. ACT/DP 는 action, observation.state 만 쓰므로
+# merge_policy_features.py 로 이어 붙인다. 원본 그대로 학습하면 손을 학습하지 않는다.
+#   action            = action(팔14) + action.hand.left(6) + action.hand.right(6) [+ action.head(2)]
+#   observation.state = observation.state(팔14) + observation.hand.{left,right}.state [+ observation.head.state]
+# 손 단위는 rad (Inspire 0..1000 아님). 손 관절 순서: thumb_1, thumb_2, index_1, middle_1, ring_1, pinky_1
+# 목(head)은 카메라를 움직인다. 녹화 중 목을 움직이면 --head 로 포함, 고정하면 제외 (TBD, 아래 참고).
+vectors:
+  action:
+    key: action
+    names:                     # 26 차원 (--head 면 끝에 head pan, tilt 추가 → 28)
+      - openarm_left_joint1.pos
+      - openarm_left_joint2.pos
+      - openarm_left_joint3.pos
+      - openarm_left_joint4.pos
+      - openarm_left_joint5.pos
+      - openarm_left_joint6.pos
+      - openarm_left_joint7.pos
+      - openarm_right_joint1.pos
+      - openarm_right_joint2.pos
+      - openarm_right_joint3.pos
+      - openarm_right_joint4.pos
+      - openarm_right_joint5.pos
+      - openarm_right_joint6.pos
+      - openarm_right_joint7.pos
+      - l_hj_thumb_1
+      - l_hj_thumb_2
+      - l_hj_index_1
+      - l_hj_middle_1
+      - l_hj_ring_1
+      - l_hj_pinky_1
+      - r_hj_thumb_1
+      - r_hj_thumb_2
+      - r_hj_index_1
+      - r_hj_middle_1
+      - r_hj_ring_1
+      - r_hj_pinky_1
+  state:
+    key: observation.state
+    same_as: action
+
+# 각 차원 그룹의 단위와 허용 범위. check_dataset.py 범위 검사에 쓰인다.
+groups:
+  arm:
+    match: "^openarm_"
+    unit: rad
+    range: [-3.5, 3.5]         # TBD: URDF limit 로 좁히기
+  hand:
+    match: "_hj_"
+    unit: rad
+    range_candidates:
+      rad: [-0.1, 1.8]
+      inspire_0_1000: [0, 1000]   # 이게 맞게 나오면 단위가 rad 가 아님 → 확인
+
+# 시뮬 URDF 구동 관절 ↔ 데이터 손 채널 (SIM_INTERFACE.md). 나머지 손 관절은 URDF mimic.
+# 이름 규칙이 같아서 보통 접두사만 바꾸면 된다. motion_acq assets/openarm_rh56f1/openarm_rh56f1.urdf 확인.
+sim_hand_mapping:
+  thumb_1:  "{l|r}_hj_thumb_1"
+  thumb_2:  "{l|r}_hj_thumb_2"
+  index_1:  "{l|r}_hj_index_1"
+  middle_1: "{l|r}_hj_middle_1"
+  ring_1:   "{l|r}_hj_ring_1"
+  pinky_1:  "{l|r}_hj_pinky_1"
+
+# --- 카메라 ------------------------------------------------------------------
+# 영상 필수 (사수 확정). arm4090 은 머리 RealSense D435i 컬러 1대 (quest-view 경유, 848x480, 30 fps).
+# 기존 데이터는 영상이 없어 재사용 불가. 콘솔 [녹화] 또는 teleop-record 에 머리 카메라가 들어가는지 확인.
+cameras:
+  - key: observation.images.head
+    shape: [480, 848, 3]       # H, W, C
+
+# --- 에피소드 메타데이터 -------------------------------------------------------
+# 파일: <dataset_root>/meta/pilots.json   형식: {"0": {"pilot": "youngseok", "success": true, "note": ""}}
+episode_meta:
+  sidecar: meta/pilots.json
+  fields: [pilot, success, note]
+  pilots: [youngseok, beomsu, donggyu]
+
+# --- 품질 기준 (check_dataset.py) --------------------------------------------
+checks:
+  min_episode_len_s: 3.0
+  max_episode_len_s: 120.0
+  dt_tolerance: 0.5            # |dt - 1/fps| <= tol/fps 아니면 프레임 드랍으로 보고
+  max_frame_drop_frac: 0.02
+  max_gap_frames: 3            # 한 번이라도 간격이 이 프레임 수를 넘으면 WARN (비율과 무관)
+  static_joint_std: 1.0e-4     # 에피소드 전체에서 이보다 안 움직이면 "죽은 채널" 의심
+  max_lag_frames: 15           # action[t] → state[t+k] 추종 지연 탐색 범위
+  min_track_corr: 0.8          # 지연 보정 후 상관 이보다 낮으면 순서/매핑 의심

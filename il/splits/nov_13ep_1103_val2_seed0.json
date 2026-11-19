@@ -1,0 +1,49 @@
+{
+ "dataset_root": "/home/user/rl_ws/il_data/nov_13ep_1103",
+ "seed": 0,
+ "args": {
+  "root": "/home/user/rl_ws/il_data/nov_13ep_1103",
+  "use": 0,
+  "val": 2,
+  "val_frac": null,
+  "holdout": 0,
+  "stratify": "pilot",
+  "holdout_pilot": null,
+  "only_success": false,
+  "seed": 0,
+  "name": "val2_seed0"
+ },
+ "train": [
+  0,
+  1,
+  2,
+  3,
+  4,
+  5,
+  7,
+  8,
+  9,
+  10,
+  11
+ ],
+ "val": [
+  6,
+  12
+ ],
+ "holdout": [],
+ "pilot_of": {
+  "0": null,
+  "1": null,
+  "2": null,
+  "3": null,
+  "4": null,
+  "5": null,
+  "7": null,
+  "8": null,
+  "9": null,
+  "10": null,
+  "11": null,
+  "6": null,
+  "12": null
+ }
+}
