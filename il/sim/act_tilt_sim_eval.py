@@ -71,6 +71,10 @@ ap.add_argument("--colors", type=int, default=0, help="paint shapes with the rea
 ap.add_argument("--holder_cups", type=int, default=1, help="0 = empty holders (as in the demos)")
 ap.add_argument("--out", default="")
 ap.add_argument("--port", type=int, default=6071)
+ap.add_argument("--max_vel", type=float, default=1.0, help="rad/s per arm joint on the published target, like act_tilt_bridge (0 = off)")
+ap.add_argument("--n_action_steps", type=int, default=0, help="execute this many actions of each chunk (0 = the checkpoint's)")
+ap.add_argument("--temporal_ensemble", type=float, default=0.0, help="ACT temporal ensembling coeff (e.g. 0.01): query every step")
+ap.add_argument("--record", type=int, default=0, help="save Kit-replay states (state_full/run/beads_track npz) of OK and FAIL envs")
 ap.add_argument("--bank", default="", help="tilt bank npz (default: the env cfg's tilt_bank_path)")
 ap.add_argument("--lerobot_py", default=next((p for p in (Path.home() / "rl_ws/venvs/lerobot_il/bin/python",
                                                            Path.home() / "lerobot_il/.venv/bin/python") if p.exists()), ""))
@@ -468,7 +472,16 @@ def rollout(env, U, cli, out: Path, tag: str, seed: int, ep: int | None) -> tupl
     n_run = len(rec_s) + round(A.hold_s * FPS) if ep is not None else round(A.closed_s * FPS)
     if A.max_s > 0:
         n_run = min(n_run, round(A.max_s * FPS))
-    nas = int(cli.hello["n_action_steps"])
+    nas = A.n_action_steps or int(cli.hello["n_action_steps"])
+    if nas > int(cli.hello["n_action_steps"]):
+        raise SystemExit(f"{TAG} --n_action_steps {nas} > the server's {cli.hello['n_action_steps']}")
+    vstep = A.max_vel / FPS if A.max_vel > 0 else float("inf")
+    raw = prev = prev_raw = q_meas_prev = None
+    n_clip = torch.zeros(N, device=dev)
+    streak, max_streak = torch.zeros(N, device=dev), torch.zeros(N, device=dev)
+    dmax = {k: torch.zeros(N, device=dev) for k in ("raw", "target", "measured")}
+    ens = []                                                              # temporal ensembling: (step, chunk) pairs
+    recd = {k: [] for k in ("q_all", "cup_r", "cup_l", "beads")} if A.record else None
     name = f"{A.mode}_{tag}_" + (f"ep{ep}_" if ep is not None else "") + f"seed{seed}_env0"
     vids = {}
     if A.video:
@@ -502,9 +515,9 @@ def rollout(env, U, cli, out: Path, tag: str, seed: int, ep: int | None) -> tupl
                       f"static {Tc[:3, 3].tolist()} {list(_quat(Tc[:3, :3]))}", flush=True)
         if j >= 0:
             if A.replay:
-                U.ext = torch.tensor(rec_a[min(j, len(rec_a) - 1), :14], device=dev).expand(N, 14)
+                raw = torch.tensor(rec_a[min(j, len(rec_a) - 1), :14], device=dev).expand(N, 14)
             elif ep is None or j < len(rec_s):                            # open: hold the last target after the recording
-                if j % nas == 0:
+                if A.temporal_ensemble > 0 or j % nas == 0:
                     st = U.robot.data.joint_pos[:, U.pidx]
                     if D == 16:                                           # open: recorded neck, closed: sim neck
                         hs = torch.tensor(rec_s[j, 14:16], device=dev).expand(N, 2) if ep is not None else U.head_policy()
@@ -518,15 +531,46 @@ def rollout(env, U, cli, out: Path, tag: str, seed: int, ep: int | None) -> tupl
                     q = torch.from_numpy(cli.chunk(st, **src).copy()).to(dev)
                     if j == 0:                                            # how far the first action jumps from the start state
                         jump = np.degrees((q[:, 0, :14].cpu().numpy() - st[:, :14])).round(1)
-                U.ext = q[:, j % nas, :14]
-                if D == 16:
-                    head_act.append(q[0, j % nas, 14:16].tolist())
+                    if A.temporal_ensemble > 0:
+                        ens = [(s0, c) for s0, c in ens if j - s0 < c.shape[1]] + [(j, q)]
+                if A.temporal_ensemble > 0:                               # ACT TemporalEnsembler: oldest prediction weight exp(0)
+                    w = torch.exp(-A.temporal_ensemble * torch.arange(len(ens), device=dev, dtype=torch.float32))
+                    raw = sum(wi * c[:, j - s0] for wi, (s0, c) in zip(w, ens)) / w.sum()
+                else:
+                    raw = q[:, j % nas]
+            if raw is not None:
+                if prev is None:                                          # like the bridge: start from the measured arm
+                    prev = U.robot.data.joint_pos[:, U.pidx].clone()
+                    prev_raw = raw[:, :14].clone()
+                c = torch.max(torch.min(raw[:, :14], U._hi), U._lo)
+                d = c - prev
+                dc = d.clamp(-vstep, vstep)
+                hit = (dc != d).any(-1)
+                n_clip += hit.float()
+                streak = torch.where(hit, streak + 1, torch.zeros_like(streak))
+                max_streak = torch.maximum(max_streak, streak)
+                dmax["raw"] = torch.maximum(dmax["raw"], (raw[:, :14] - prev_raw).abs().amax(-1))
+                dmax["target"] = torch.maximum(dmax["target"], dc.abs().amax(-1))
+                prev, prev_raw = prev + dc, raw[:, :14].clone()
+                U.ext = prev
+                if D == 16 and raw.shape[1] == 16:
+                    head_act.append(raw[0, 14:16].tolist())
                     if ep is None:                                        # closed: the neck follows the policy, camera moves with it
-                        U.set_head_target(q[:, j % nas, 14:16])
+                        U.set_head_target(raw[:, 14:16])
+            qm = U.robot.data.joint_pos[:, U.pidx]
+            if q_meas_prev is not None:
+                dmax["measured"] = torch.maximum(dmax["measured"], torch.nan_to_num((qm - q_meas_prev).abs().amax(-1)))
+            q_meas_prev = qm.clone()
         env.step(zero)
         if A.colors and k < 2:                                            # the renderer overwrites shape colors on its first render
             U.paint()
         nan |= ~torch.isfinite(U.robot.data.joint_pos).all(-1)
+        if recd is not None:                                              # env-local, cup quats wxyz (kit_tilt_render format)
+            o = U.scene.env_origins
+            recd["q_all"].append(U.robot.data.joint_pos.cpu().numpy())
+            for key, obj in (("cup_r", U.cup), ("cup_l", U.rcv)):
+                recd[key].append(torch.cat([obj.data.root_pos_w - o, obj.data.root_quat_w], -1).cpu().numpy())
+            recd["beads"].append((U.pbeads.data.object_pos_w - o.unsqueeze(1)).cpu().numpy())
         if A.trace:
             trace_step(U, tr)
         if A.mode == "closed" or A.video:                               # the head camera exists
@@ -560,7 +604,15 @@ def rollout(env, U, cli, out: Path, tag: str, seed: int, ep: int | None) -> tupl
              "phys_err": int(bool(nan[i])), "attach": A.attach, "src_off": off_str(A.src_off, i), "rcv_off": off_str(A.rcv_off, i),
              **{f"tin_{sd}_{k}": v for sd in "rl" for k, v in zip(("x_mm", "y_mm", "z_mm", "ax", "ay", "az"), tin[sd][i])}}
             for i in range(N)]
-    info = {"name": name, "steps": n_pre + n_run, "wall_s": round(time.monotonic() - t0, 1), "gpu_mib": gpu_mib(),
+    deg = {k: (torch.rad2deg(v)).cpu().numpy() for k, v in dmax.items()}
+    for i, r in enumerate(rows):
+        r.update({"clip_steps": int(n_clip[i]), "clip_max_streak": int(max_streak[i]), "max_dq_raw_deg": round(float(deg["raw"][i]), 2),
+                  "max_dq_target_deg": round(float(deg["target"][i]), 2), "max_dq_measured_deg": round(float(deg["measured"][i]), 2)})
+    if recd is not None:
+        save_records(out, name, U, rows, recd)
+    info = {"name": name, "steps": n_pre + n_run, "max_vel": A.max_vel, "n_action_steps": nas, "temporal_ensemble": A.temporal_ensemble,
+            "clip_steps_mean": float(n_clip.mean()), "clip_frac_of_policy_steps": float(n_clip.mean()) / max(1, n_run),
+            "max_dq_deg_env_median": {k: float(np.median(v)) for k, v in deg.items()}, "wall_s": round(time.monotonic() - t0, 1), "gpu_mib": gpu_mib(),
             "start_err_rad_gt005": start_err, "hand_r_q_at_start": [round(x, 2) for x in hand_q], "src_at_start": src0, "state_dim": D, "head_fk_err_mm_deg": fk_err,
             "first_action_minus_state_deg_env0": jump[0].tolist() if jump is not None else [],
             "first_action_jump_deg_max_mean_env": float(np.abs(jump).max(1).mean()) if jump is not None else -1, "head_start_enc_deg": np.degrees(h0).round(2).tolist(),
@@ -569,6 +621,28 @@ def rollout(env, U, cli, out: Path, tag: str, seed: int, ep: int | None) -> tupl
         info["rec_state0_minus_tilt_now"] = np.round(rec_s[0, :14] - np.array(TILT_NOW), 3).tolist()
     print(f"{TAG} {json.dumps(info)} · rcv mean {np.mean([r['n_in_rcv'] for r in rows]):.2f}/{BEADS}", flush=True)
     return rows, info
+
+
+def save_records(out: Path, name: str, U, rows: list[dict], recd: dict) -> None:
+    """Kit RTX replay input (hdgp scripts/tools/tilt_newton/kit_tilt_render.py --run): per chosen env a folder with
+    state_full.npz (joint_names, q_all), run.npz (t, cup_r, cup_l: pos + quat wxyz, env-local) and beads_track.npz (beads).
+    States are recorded per 30 Hz policy step and written twice (60 Hz, the renderer's assumed rate; --stride 2 = 30 fps)."""
+    ok = [r["env"] for r in rows if r["success"]][:8]
+    fail = sorted((r for r in rows if not r["success"] and not r["phys_err"]), key=lambda r: -r["n_in_rcv"])
+    pick = ok + [r["env"] for r in fail[:2]] + [r["env"] for r in fail if r["n_in_rcv"] == 0][:2]
+    arr = {k: np.repeat(np.stack(v), 2, axis=0) for k, v in recd.items()}
+    jn = np.array(list(U.robot.data.joint_names))
+    base = name[: -len("_env0")]
+    for e in dict.fromkeys(pick):
+        r = rows[e]
+        d = out / "record" / f"{'OK' if r['success'] else 'FAIL'}_{base}_env{e}_{r['n_in_rcv']}of20"
+        d.mkdir(parents=True, exist_ok=True)
+        np.savez_compressed(d / "state_full.npz", joint_names=jn, q_all=arr["q_all"][:, e])
+        np.savez_compressed(d / "run.npz", t=np.arange(len(arr["cup_r"])) / 60.0, cup_r=arr["cup_r"][:, e], cup_l=arr["cup_l"][:, e])
+        np.savez_compressed(d / "beads_track.npz", beads=arr["beads"][:, e])
+        (d / "meta.json").write_text(json.dumps({**r, "rate_hz": 60, "frames_repeated": 2, "src_usd": U.cfg.src_usd,
+                                                 "rcv_usd": U.cfg.rcv_usd, "colors_sRGB": COLORS}, default=str, indent=1))
+    print(f"{TAG} records: {len(dict.fromkeys(pick))} envs -> {out / 'record'}", flush=True)
 
 
 def parse_range(spec: str) -> list[int]:
@@ -686,7 +760,8 @@ def main() -> None:
                        "camera": {"file": A.headcam, "pose": A.cam_pose, "renderer": "NewtonWarpRenderer"},
                        "start": "recorded state[0]" if A.mode == "open" else "tilt_now", "move_s": MOVE_S, "settle_s": SETTLE_S,
                        "hold_s": A.hold_s, "closed_s": A.closed_s, "max_s": A.max_s, "policy_hz": FPS,
-                       "n_action_steps": cli.hello["n_action_steps"], "physics": "Newton (Isaac Lab 3)",
+                       "n_action_steps": A.n_action_steps or cli.hello["n_action_steps"], "physics": "Newton (Isaac Lab 3)",
+                       "max_vel_rad_s": A.max_vel, "temporal_ensemble": A.temporal_ensemble,
                        "success_rule": "n_in_rcv == beads and not dropped and receiver not fallen at the end (env success_in_frac 1.0)"},
         "wall_s": round(time.monotonic() - t0, 1), "gpu_mib_max": max(i["gpu_mib"] for i in infos)}
     (out / "summary.json").write_text(json.dumps(summary, indent=1))
