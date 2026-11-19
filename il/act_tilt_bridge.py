@@ -106,7 +106,7 @@ def check_hello(h: dict) -> int:
 def check_start_gap(raw0: np.ndarray, meas: np.ndarray, tol: float, what: str = "rad (--max-start-gap)") -> float:
     gap = float(np.abs(raw0 - meas).max())
     if gap > tol:
-        raise RuntimeError(f"first action is {gap:.3f} {what} {tol} from the measured pose")
+        raise RuntimeError(f"first policy target is {gap:.3f} {what} {tol} from the reference pose")
     return gap
 
 
@@ -316,9 +316,9 @@ def main() -> int:
     ap.add_argument("--ckpt")
     ap.add_argument("--execute", action="store_true", help="publish to the pd nodes (robot moves; user approval)")
     ap.add_argument("--max-s", type=float, default=40.0, help="(0, 120]")
-    ap.add_argument("--max-start-gap", type=float, default=0.10, help="rad, any joint, first action vs measured, (0, 0.3]")
+    ap.add_argument("--max-start-gap", type=float, default=0.10, help="rad, any joint, first policy target after the start ramp vs the ramp end, (0, 0.3]")
     ap.add_argument("--ramp-vel", type=float, default=0.25, help="rad/s of the start ramp to the first policy target, (0, 0.5]")
-    ap.add_argument("--max-ramp-gap", type=float, default=0.25, help="rad, refuse when the first policy target is farther, (0, 0.3]")
+    ap.add_argument("--max-ramp-gap", type=float, default=0.25, help="rad, refuse when the first policy target is farther; the ramp must also fit in 1 s, (0, 0.3]")
     ap.add_argument("--max-vel", type=float, default=1.0, help="rad/s per joint on the published target, (0, 1.5]")
     ap.add_argument("--max-track-err", type=float, default=0.25, help="rad, abort when max|target - measured| exceeds")
     ap.add_argument("--max-head-vel", type=float, default=60.0, help="deg/s per head axis (16-dim ckpt), (0, 60] (the head driver caps at 60)")
@@ -346,6 +346,8 @@ def main() -> int:
                          ("--max-head-vel", args.max_head_vel, 60.0), ("--max-head-start-gap", args.max_head_start_gap, 30.0)):
         if not 0 < v <= top:
             raise SystemExit(f"{name} must be in (0, {top:g}], got {v}")
+    if args.ramp_vel > args.max_vel:
+        raise SystemExit(f"--ramp-vel {args.ramp_vel} > --max-vel {args.max_vel}")
     lo, hi = load_limits(args.profile)
     log_dir = args.log or HERE / "_work/act_tilt_runs" / time.strftime("%Y%m%d_%H%M%S")
 
@@ -419,6 +421,7 @@ def main() -> int:
         print(f"[bridge] {len(rec['t'])} steps, {n_pub} published -> {log_dir / 'act_tilt_run.npz'}")
         # summary.json: the one file the s2r console card reads (11.19 s2r:deploy)
         lat = np.array(rec["latency"], dtype=float) * 1000
+        lat = lat[~np.isnan(lat)]              # ramp steps make no policy call
         both = rec["target"] and len(rec["target"]) == len(rec["q_meas"])
         d = np.abs(np.array(rec["target"]) - np.array(rec["q_meas"])) if both else None
         gap = d[:, :14].max() if both else None
@@ -519,6 +522,7 @@ def main() -> int:
         raw = call(conn, img, q, True, INFER_TIMEOUT_S)
         lat = (time.perf_counter() - tc) * 1000
         sa, ia = fresh(tq, ti)
+        q, _, tq, ti = inputs()               # ramp from the pose after the first inference, not before it
         a0 = np.concatenate([np.clip(raw[:14], lo, hi)] + ([np.clip(raw[14:], hlo, hhi)] if n_dim == 16 else []))
         if n_dim == 16:
             hg = check_start_gap(np.rad2deg(a0[14:]), np.rad2deg(q[14:]), args.max_head_start_gap,
@@ -528,6 +532,7 @@ def main() -> int:
         print(f"[bridge] start ramp {float(np.abs(a0[:14] - q[:14]).max()):.3f} rad in {len(ramp)} steps "
               f"({len(ramp) * DT:.2f} s at <= {args.ramp_vel} rad/s)")
         q_ramp0 = q.copy()
+        t_start = time.monotonic()            # schedule from here, else the inference time bursts the first steps
         for i, arm in enumerate(ramp, 1):
             if stop.is_set():
                 break
@@ -543,7 +548,7 @@ def main() -> int:
                     head_pub.publish(String(data=head_stream_body(k, target[14:])))
                 n_pub += 1
             prev = target
-            for name, v in zip(rec, (time.monotonic() - t_begin, q, raw, target, ia, sa, lat if i == 1 else 0.0)):
+            for name, v in zip(rec, (time.monotonic() - t_begin, q, raw, target, ia, sa, lat if i == 1 else np.nan)):
                 rec[name].append(v)
             k += 1
             time.sleep(max(0.0, t_start + k * DT - time.monotonic()))
