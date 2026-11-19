@@ -10,6 +10,8 @@ captured nearest T - offset (vision clock); a frame further than --max-skew-s aw
 
 Writes a new dataset with the recorder's features plus observation.images.<cam> and
 observation.camera.<cam>.{sample_time_ns,sequence,healthy}, the same layout a one-PC recording has.
+Train on arm4090_<ts> (one PC, cameras inside) or arm4090_<ts>_merged; the camera-less robot folder and
+<ts>_video are the raw halves of a merged one.
 The two inputs are left as they are.
 """
 
@@ -67,6 +69,18 @@ def _image(item: dict, key: str) -> np.ndarray:
     return (t.permute(1, 2, 0).clamp(0, 1).numpy() * 255.0).round().astype(np.uint8)
 
 
+def check_pair(rec_root: Path, rec_info: dict, vid_info: dict) -> None:
+    """Refuse a video folder recorded next to another robot dataset (11.19+ video folders name theirs)."""
+    paired = ((vid_info.get("handumi") or {}).get("vision_recording") or {}).get("recorder")
+    if paired and paired != rec_root.name:
+        raise SystemExit(f"this video belongs to {paired}, not {rec_root.name}")
+    # 11.19+ video episodes are the recorder's: a different count means one side lost an episode, and the
+    # nearest-frame pick would paste another episode's frames into it
+    if paired and vid_info.get("total_episodes") != rec_info.get("total_episodes"):
+        raise SystemExit(f"episodes differ: recorder {rec_info.get('total_episodes')}, "
+                         f"video {vid_info.get('total_episodes')}")
+
+
 def merge(rec_root: Path, video_root: Path, out: Path, max_skew_s: float = 0.06) -> dict:
     from lerobot.datasets.lerobot_dataset import LeRobotDataset
 
@@ -75,6 +89,7 @@ def merge(rec_root: Path, video_root: Path, out: Path, max_skew_s: float = 0.06)
     from motion_acq.scripts.record_video import ONE_FILE_PER_EPISODE_MB
 
     rec_info, vid_info = load_info(rec_root), load_info(video_root)
+    check_pair(rec_root, rec_info, vid_info)
     if rec_info["fps"] != vid_info["fps"]:
         raise SystemExit(f"fps differ: recorder {rec_info['fps']}, video {vid_info['fps']}")
     cams = [k.split(".", 2)[2] for k, v in vid_info["features"].items()
@@ -141,6 +156,7 @@ def merge(rec_root: Path, video_root: Path, out: Path, max_skew_s: float = 0.06)
         log.warning("recorder has %d episodes, video %s (older chunked video, or a lost start/save)",
                     report["episodes"], vid_info.get("total_episodes"))
     update_handumi_metadata(out, {**(rec_info.get("handumi") or {}),
+                                  "repo_id": f"local/{out.name}",
                                   "video_keys": [f"observation.images.{c}" for c in cams],
                                   "merged_video": {"recorder": str(rec_root), "video": str(video_root),
                                                    "max_sync_skew_s": max_skew_s, **report}})

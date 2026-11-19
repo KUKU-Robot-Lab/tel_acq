@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import logging
+import os
 import signal
 import socket
 import threading
@@ -44,6 +45,11 @@ def apply_control(recording: bool, message: str) -> str:
     if command in ("save", "discard"):
         return command if recording else "ignore"
     return "ignore"
+
+
+def recorder_name(video_dir_name: str) -> str:
+    """The robot dataset a video folder belongs to: arm4090_<ts>_video -> arm4090_<ts>."""
+    return video_dir_name.removesuffix("_video")
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -88,10 +94,10 @@ def main(argv: list[str] | None = None) -> None:
 
     from motion_acq.cameras.usb import (build_camera_specs, camera_output_size, connect_cameras,
                                         disconnect_cameras, read_camera_samples, resolve_camera_ids)
-    from motion_acq.config import station_rig_config
+    from motion_acq.config import STATION_ENV, station_rig_config
     from motion_acq.dataset.writer import update_handumi_metadata
     from motion_acq.scripts.record import _install_strict_streaming_encoder, _select_video_encoder
-    from motion_acq.scripts.teleop_record import AsyncLeRobotWriter
+    from motion_acq.scripts.teleop_record import AsyncLeRobotWriter, DatasetWriteError
 
     rig = args.rig_config or station_rig_config()
     names = [n.strip() for n in args.cameras.split(",") if n.strip()]
@@ -119,6 +125,8 @@ def main(argv: list[str] | None = None) -> None:
         dataset.meta.update_chunk_settings(video_files_size_in_mb=ONE_FILE_PER_EPISODE_MB)
         update_handumi_metadata(out, {"vision_recording": {
             "host": socket.gethostname(), "cameras": names, "time_base": "CLOCK_MONOTONIC of this PC (ns)",
+            # 11.19: the robot dataset this folder pairs with (the console names it <recorder>_video)
+            "recorder": recorder_name(out.name), "station": os.environ.get(STATION_ENV, ""),
             "episodes": "the recorder's (UDP start/save/discard)",
             "merge": "macq merge-video <recorder dataset> --video <this folder>"}})
         writer = AsyncLeRobotWriter(dataset, max_pending_frames=max(2, args.fps * 2), use_videos=True)
@@ -131,26 +139,48 @@ def main(argv: list[str] | None = None) -> None:
                  args.control_port)
         if stop.is_set():
             log.info("stopped before the first frame")
-        while not stop.is_set():
-            while True:  # every control datagram that arrived since the last tick
+        def drop(reason: str) -> None:
+            """Throw the open episode away; a writer error then no longer blocks later episodes or finalize."""
+            nonlocal recording, rows
+            try:
+                writer.clear_episode()  # also resets the writer's episode error
+            except DatasetWriteError:
+                log.exception("clearing the episode failed")
+            log.warning("%s: discarded the open episode (%d rows)", reason, rows)
+            recording, rows = False, 0
+
+        def drain() -> None:
+            """Apply every control datagram that arrived since the last tick."""
+            nonlocal recording, rows, episodes
+            while True:
                 try:
                     message = control.recv(256).decode("utf-8", "replace").strip()
                 except BlockingIOError:
-                    break
+                    return
                 action = apply_control(recording, message)
-                if action in ("discard", "restart"):
-                    writer.clear_episode()
-                    log.info("%s: discarded the open episode (%d rows)", message, rows)
-                if action == "save":
-                    writer.save_episode(rows)
-                    episodes += 1
-                    log.info("%s: saved video episode %d (%d rows)", message, episodes - 1, rows)
                 if action == "ignore":
                     log.warning("ignored %r (recording=%s)", message, recording)
-                if action != "ignore":
-                    recording, rows = action in ("start", "restart"), 0
-                    if recording:
+                elif action == "save" and rows == 0:  # start and save in one tick: nothing to save
+                    drop(f"{message} (no rows)")
+                elif action == "save":
+                    try:
+                        writer.save_episode(rows)
+                    except DatasetWriteError:
+                        log.exception("%s: saving the video episode failed", message)
+                        drop(message)
+                    else:
+                        episodes += 1
+                        log.info("%s: saved video episode %d (%d rows)", message, episodes - 1, rows)
+                        recording, rows = False, 0
+                else:
+                    if recording:  # discard, or a start while one is open (its save was lost)
+                        drop(message)
+                    if action in ("start", "restart"):
+                        recording, rows = True, 0
                         log.info("%s: recording", message)
+
+        while not stop.is_set():
+            drain()
             now = time.monotonic_ns()
             # read every tick, recording or not, so the camera buffers never back up between episodes
             frame, _ = read_camera_samples(cameras, names, target_time_ns=now - int(SYNC_LAG_S * 1e9),
@@ -160,12 +190,14 @@ def main(argv: list[str] | None = None) -> None:
                 frame["observation.sync.target_time_ns"] = np.array([now - int(SYNC_LAG_S * 1e9)], dtype=np.int64)
                 frame["observation.sync.record_time_ns"] = np.array([now], dtype=np.int64)
                 frame["task"] = "video"
-                writer.add_frame(frame)
-                rows += 1
+                try:
+                    writer.add_frame(frame)
+                    rows += 1
+                except DatasetWriteError:
+                    log.exception("writing a frame failed")
+                    drop("write error")
                 if rows >= max_rows:
-                    writer.clear_episode()
-                    log.warning("no save/discard after %.0f s: dropped the episode", args.max_episode_s)
-                    recording, rows = False, 0
+                    drop(f"no save/discard after {args.max_episode_s:.0f} s")
             next_ns += period_ns
             wait = next_ns - time.monotonic_ns()
             if wait > 0:
@@ -174,9 +206,9 @@ def main(argv: list[str] | None = None) -> None:
                 missed = -wait // period_ns
                 skipped += missed
                 next_ns += missed * period_ns
+        drain()  # a "save" that arrived with the stop must still save
         if recording:
-            writer.clear_episode()
-            log.info("stopped mid-episode: discarded it (%d rows)", rows)
+            drop("stopped mid-episode")
         log.info("stopped: %d video episodes, %d late ticks skipped", episodes, skipped)
     finally:
         if writer is not None:
