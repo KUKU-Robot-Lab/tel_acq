@@ -25,6 +25,15 @@ def apply(T: np.ndarray, x: np.ndarray) -> np.ndarray:
     return out
 
 
+def good_env(d) -> int:
+    """First env whose palm trace is finite from the policy start (a NaN env stays NaN for the rest of the process)."""
+    n0 = int(d["n_pre"])
+    ok = np.isfinite(d["palm_R_r"][n0:]).all((0, 2, 3)) & np.isfinite(d["palm_R_l"][n0:]).all((0, 2, 3))
+    if not ok.any():
+        raise SystemExit("no finite env in the trace")
+    return int(np.argmax(ok))
+
+
 def mouths(d, Tr: np.ndarray, Tl: np.ndarray):
     """(T,N,3) source mouth, receiver mouth, source axis, receiver axis from palm poses and the two T_in."""
     def cup(side, T, top):
@@ -36,15 +45,23 @@ def mouths(d, Tr: np.ndarray, Tl: np.ndarray):
     return ms, mr, a_s, a_r
 
 
-def residuals(x, data, base, a):
+def windows(data, base, a) -> list:
+    """Pour steps fixed from the base T_in (a moving window would let the fit shrink the tilt to drop residuals)."""
+    out = []
+    for d in data:
+        n0, e = int(d["n_pre"]), good_env(d)
+        a_s = mouths(d, base["T_in_r"], base["T_in_l"])[2][n0:, e]
+        out.append(np.degrees(np.arccos(np.clip(a_s[:, 2], -1, 1))) > a.pour_deg)
+    return out
+
+
+def residuals(x, data, base, a, wins):
     Tr, Tl = apply(base["T_in_r"], x[:6]), apply(base["T_in_l"], x[6:])
     res = []
-    for d in data:
-        n0 = int(d["n_pre"])
-        ms, mr, a_s, a_r = (v[n0:, 0] for v in mouths(d, Tr, Tl))
-        pour = np.degrees(np.arccos(np.clip(a_s[:, 2], -1, 1))) > a.pour_deg
+    for d, pour in zip(data, wins):
+        n0, e = int(d["n_pre"]), good_env(d)
+        ms, mr, a_s, a_r = (v[n0:, e] for v in mouths(d, Tr, Tl))
         if not pour.any():
-            res.append(np.full(4, 1.0))                                     # never pours with this pose: big penalty
             continue
         dm = ms[pour] - mr[pour]
         res += [dm[:, 0] / 0.01, dm[:, 1] / 0.01, (dm[:, 2] - a.above * 1e-3) / 0.01,
@@ -57,8 +74,8 @@ def residuals(x, data, base, a):
 def report(tag, x, data, base, a):
     Tr, Tl = apply(base["T_in_r"], x[:6]), apply(base["T_in_l"], x[6:])
     for d, f in zip(data, a.trace):
-        n0 = int(d["n_pre"])
-        ms, mr, a_s, a_r = (v[n0:, 0] for v in mouths(d, Tr, Tl))
+        n0, e = int(d["n_pre"]), good_env(d)
+        ms, mr, a_s, a_r = (v[n0:, e] for v in mouths(d, Tr, Tl))
         tilt = np.degrees(np.arccos(np.clip(a_s[:, 2], -1, 1)))
         pour = tilt > a.pour_deg
         rt = np.degrees(np.arccos(np.clip(a_r[:, 2], -1, 1)))
@@ -84,7 +101,8 @@ def main() -> None:
     data = [np.load(f) for f in a.trace]
     x0 = np.zeros(12)
     report("base", x0, data, base, a)
-    r = least_squares(residuals, x0, args=(data, base, a), x_scale=np.r_[[0.3] * 3, [0.03] * 3, [0.3] * 3, [0.03] * 3])
+    wins = windows(data, base, a)
+    r = least_squares(residuals, x0, args=(data, base, a, wins), x_scale=np.r_[[0.3] * 3, [0.03] * 3, [0.3] * 3, [0.03] * 3])
     report("fit ", r.x, data, base, a)
     print(f"source: rot {np.degrees(np.linalg.norm(r.x[:3])):.1f} deg, move {np.round(r.x[3:6] * 1e3, 1).tolist()} mm (palm frame) · "
           f"receiver: rot {np.degrees(np.linalg.norm(r.x[6:9])):.1f} deg, move {np.round(r.x[9:] * 1e3, 1).tolist()} mm · cost {r.cost:.1f}")
