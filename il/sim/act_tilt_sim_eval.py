@@ -64,6 +64,8 @@ ap.add_argument("--src_off", default="", help="attach: source cup offsets from t
 ap.add_argument("--closed_start", choices=["tilt_now", "knot"], default="tilt_now",
                 help="closed mode start: fixed tilt_now, or each bank row's first tilt-trajectory knot")
 ap.add_argument("--rcv_off", default="", help="attach: same for the receiver cup (left hand)")
+ap.add_argument("--tin_json", default="", help="attach: {'T_in_r': 4x4, 'T_in_l': 4x4} cup-in-palm for ALL envs (bank convention, "
+                "receiver = shaker_c origin); offsets apply on top")
 ap.add_argument("--colors", type=int, default=0, help="paint shapes with the real head-camera colors")
 ap.add_argument("--holder_cups", type=int, default=1, help="0 = empty holders (as in the demos)")
 ap.add_argument("--out", default="")
@@ -205,6 +207,12 @@ class ActTiltEvalEnv(RhTiltEnv):
             root[:, :3] += org
             if A.attach:
                 Tb, Ti = pose_T(root), self._T_in[side][env_ids]
+                if A.tin_json:                                             # one T_in for every env: palm from the bank, cup = palm x T_in
+                    Ti = torch.tensor(json.loads(Path(A.tin_json).read_text())[f"T_in_{side}"], device=dev,
+                                      dtype=torch.float32).expand(n, 4, 4)
+                    Tc = Tb @ torch.linalg.inv(self._T_in[side][env_ids]) @ Ti
+                    root[:, :7] = torch.cat([Tc[:, :3, 3], mat_to_quat(Tc[:, :3, :3])], -1)
+                    Tb = pose_T(root)
                 if self.off[side] is not None:
                     root[:, :7] = regrasp(root[:, :7], Ti, self.off[side][env_ids])
                 # palm = Tb inv(Ti) stays where the bank put it; the cup moves to root
@@ -421,6 +429,7 @@ def trace_step(U, tr: dict) -> None:
     rec["q"], rec["q_cmd"] = U.robot.data.joint_pos[:, U.pidx], torch.cat([U._q_cmd["l"], U._q_cmd["r"]], -1)
     for side in "rl":
         rec[f"palm_{side}"] = U.robot.data.body_pos_w[:, U._palm_b[side]] - o
+        rec[f"palm_R_{side}"] = _quat_to_R(U.robot.data.body_quat_w[:, U._palm_b[side]])
     for k in ("n_in", "n_src", "n_lost"):
         rec[k] = U._stat[k]
     for k, v in rec.items():
@@ -663,7 +672,7 @@ def main() -> None:
         "mode": A.mode, "replay_demo": A.replay, "result": summarize(rows), "rollouts": infos,
         "conditions": {"ckpt": str(ck), "ckpt_md5": md5(ck / "model.safetensors"), "ckpt_step": ck.parent.name,
                        "bead_d_m": BEAD_D, "beads": BEADS, "state_dim": int(cli.hello["state_dim"]),
-                       "cups": (f"rigid to the palms, T_in = bank + offsets src '{A.src_off}' rcv '{A.rcv_off}'" if A.attach
+                       "cups": (f"rigid to the palms, T_in = {A.tin_json or 'bank'} + offsets src '{A.src_off}' rcv '{A.rcv_off}'" if A.attach
                                 else "grasped by the fingers from a random rcg04 bank row per env (env reset)"),
                        "colors": A.colors, "holder_cups": A.holder_cups, "closed_start": A.closed_start, "bead_jitter_mm": A.bead_jitter_mm, "num_envs": U.num_envs,
                        "seeds": seeds, "episodes": eps, "hdgp_head": hdgp_head, "task": "open-rh_r_tilt (subclass)",
