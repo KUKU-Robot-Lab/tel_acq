@@ -33,6 +33,7 @@ log = logging.getLogger("record_video")
 SYNC_LAG_S = 0.04  # as teleop-record: ask for frames slightly in the past so every camera has one
 STALE_S = 0.5
 MAX_SKEW_S = 0.06
+ONE_FILE_PER_EPISODE_MB = 0.001  # any episode is bigger, so every save opens a new video file
 
 
 def apply_control(recording: bool, message: str) -> str:
@@ -114,6 +115,8 @@ def main(argv: list[str] | None = None) -> None:
                                         streaming_encoding=True, encoder_queue_maxsize=max(1, args.fps),
                                         encoder_threads=encoder.threads)
         _install_strict_streaming_encoder(dataset)
+        # 11.19 user: one mp4 per episode per camera (v3 appends episodes to file-NNN.mp4 until this size)
+        dataset.meta.update_chunk_settings(video_files_size_in_mb=ONE_FILE_PER_EPISODE_MB)
         update_handumi_metadata(out, {"vision_recording": {
             "host": socket.gethostname(), "cameras": names, "time_base": "CLOCK_MONOTONIC of this PC (ns)",
             "episodes": "the recorder's (UDP start/save/discard)",

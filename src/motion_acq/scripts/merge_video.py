@@ -72,6 +72,7 @@ def merge(rec_root: Path, video_root: Path, out: Path, max_skew_s: float = 0.06)
 
     from motion_acq.dataset.writer import load_info, update_handumi_metadata
     from motion_acq.scripts.record import _select_video_encoder
+    from motion_acq.scripts.record_video import ONE_FILE_PER_EPISODE_MB
 
     rec_info, vid_info = load_info(rec_root), load_info(video_root)
     if rec_info["fps"] != vid_info["fps"]:
@@ -92,6 +93,7 @@ def merge(rec_root: Path, video_root: Path, out: Path, max_skew_s: float = 0.06)
     out_ds = LeRobotDataset.create(repo_id=f"local/{out.name}", root=out, fps=rec_info["fps"],
                                    robot_type=rec_info.get("robot_type"), features=feats, use_videos=True,
                                    image_writer_processes=0, image_writer_threads=4, vcodec=encoder.vcodec)
+    out_ds.meta.update_chunk_settings(video_files_size_in_mb=ONE_FILE_PER_EPISODE_MB)  # as record-video
     frames = {}  # cam -> (sorted capture times, row index into the video dataset, sequence)
     for cam in cams:
         t = _col(vid[f"observation.camera.{cam}.sample_time_ns"])
