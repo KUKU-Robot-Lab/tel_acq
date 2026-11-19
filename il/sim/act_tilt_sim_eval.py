@@ -73,7 +73,7 @@ ap.add_argument("--out", default="")
 ap.add_argument("--port", type=int, default=6071)
 ap.add_argument("--max_vel", type=float, default=1.0, help="rad/s per arm joint on the published target, like act_tilt_bridge (0 = off)")
 ap.add_argument("--n_action_steps", type=int, default=0, help="execute this many actions of each chunk (0 = the checkpoint's)")
-ap.add_argument("--temporal_ensemble", type=float, default=0.0, help="ACT temporal ensembling coeff (e.g. 0.01): query every step")
+ap.add_argument("--temporal_ensemble", type=float, default=0.0, help="ACT temporal ensembling coeff (0 = off; e.g. 0.01, negative favors newer chunks): query every step")
 ap.add_argument("--record", type=int, default=0, help="save Kit-replay states (state_full/run/beads_track npz) of OK and FAIL envs")
 ap.add_argument("--bank", default="", help="tilt bank npz (default: the env cfg's tilt_bank_path)")
 ap.add_argument("--lerobot_py", default=next((p for p in (Path.home() / "rl_ws/venvs/lerobot_il/bin/python",
@@ -517,7 +517,7 @@ def rollout(env, U, cli, out: Path, tag: str, seed: int, ep: int | None) -> tupl
             if A.replay:
                 raw = torch.tensor(rec_a[min(j, len(rec_a) - 1), :14], device=dev).expand(N, 14)
             elif ep is None or j < len(rec_s):                            # open: hold the last target after the recording
-                if A.temporal_ensemble > 0 or j % nas == 0:
+                if A.temporal_ensemble != 0 or j % nas == 0:
                     st = U.robot.data.joint_pos[:, U.pidx]
                     if D == 16:                                           # open: recorded neck, closed: sim neck
                         hs = torch.tensor(rec_s[j, 14:16], device=dev).expand(N, 2) if ep is not None else U.head_policy()
@@ -531,9 +531,9 @@ def rollout(env, U, cli, out: Path, tag: str, seed: int, ep: int | None) -> tupl
                     q = torch.from_numpy(cli.chunk(st, **src).copy()).to(dev)
                     if j == 0:                                            # how far the first action jumps from the start state
                         jump = np.degrees((q[:, 0, :14].cpu().numpy() - st[:, :14])).round(1)
-                    if A.temporal_ensemble > 0:
+                    if A.temporal_ensemble != 0:
                         ens = [(s0, c) for s0, c in ens if j - s0 < c.shape[1]] + [(j, q)]
-                if A.temporal_ensemble > 0:                               # ACT TemporalEnsembler: oldest prediction weight exp(0)
+                if A.temporal_ensemble != 0:                               # ACT TemporalEnsembler: oldest prediction weight exp(0)
                     w = torch.exp(-A.temporal_ensemble * torch.arange(len(ens), device=dev, dtype=torch.float32))
                     raw = sum(wi * c[:, j - s0] for wi, (s0, c) in zip(w, ens)) / w.sum()
                 else:
