@@ -499,6 +499,11 @@ def rollout(env, U, cli, out: Path, tag: str, seed: int, ep: int | None) -> tupl
             p0 = (U.robot.data.body_pos_w[0, U.head_b] - U.scene.env_origins[0]).cpu().numpy()
             fk_err = [round(float(np.linalg.norm(p0 - Tf[:3, 3]) * 1e3), 1),
                       round(math.degrees(math.acos(np.clip((np.trace(Tf[:3, :3].T @ R0) - 1) / 2, -1, 1))), 2)]
+            if A.mode == "closed" or A.video:                           # mounted camera vs the calibrated static camera pose
+                cd = U.scene["head_cam"].data
+                Tc = np.array(json.loads(Path(A.headcam).read_text())["poses"][A.cam_pose]["T_base_cam"])
+                print(f"{TAG} head cam pos {(cd.pos_w[0] - U.scene.env_origins[0]).tolist()} quat_ros {cd.quat_w_ros[0].tolist()} · "
+                      f"static {Tc[:3, 3].tolist()} {list(_quat(Tc[:3, :3]))}", flush=True)
         if j >= 0:
             if A.replay:
                 U.ext = torch.tensor(rec_a[min(j, len(rec_a) - 1), :14], device=dev).expand(N, 14)
