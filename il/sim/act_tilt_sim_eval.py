@@ -70,6 +70,7 @@ ap.add_argument("--colors", type=int, default=0, help="paint shapes with the rea
 ap.add_argument("--holder_cups", type=int, default=1, help="0 = empty holders (as in the demos)")
 ap.add_argument("--out", default="")
 ap.add_argument("--port", type=int, default=6071)
+ap.add_argument("--bank", default="", help="tilt bank npz (default: the env cfg's tilt_bank_path)")
 ap.add_argument("--lerobot_py", default=next((p for p in (Path.home() / "rl_ws/venvs/lerobot_il/bin/python",
                                                            Path.home() / "lerobot_il/.venv/bin/python") if p.exists()), ""))
 sim_app.add_app_args(ap)
@@ -642,6 +643,8 @@ def main() -> None:
 
     cfg, _ = resolve_task_config("open-rh_r_tilt", "rl_games_cfg_entry_point")
     cfg.scene.num_envs = A.num_envs or (16 if A.mode == "open" else 64)
+    if A.bank:
+        cfg.tilt_bank_path = A.bank
     cfg.ctrl_ticks = 2                                                    # env step = 30 Hz policy step = 2 x 60 Hz ticks
     cfg.bead_d, cfg.n_beads = BEAD_D, BEADS
     cfg.episode_length_s = 1e4
