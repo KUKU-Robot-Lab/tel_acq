@@ -47,6 +47,7 @@ STALE_HOLD_S = 0.1                      # how long an age over MAX_AGE_S may las
 HARD_AGE_S = 0.3                        # any single age over this aborts
 MAX_STAMP_AGE_S = 0.5     # camera header.stamp vs node clock
 MAX_VEL_CLIP_FRAMES = 15  # consecutive frames held back by --max-vel
+HEAD_RAMP_DEG_S = 20.0    # neck speed during the start ramp (a path F start can be 20-30 deg off)
 HANDOVER_FRAMES = 10      # after the start ramp the arm speed cap grows --ramp-vel -> --max-vel over these frames (sim 11.20: else 0.25 -> 1.0 rad/s in one frame)
 CAM_SIZES = ((720, 1280), (480, 848))
 INFER_TIMEOUT_S = 0.5
@@ -371,11 +372,13 @@ def main() -> int:
     ap.add_argument("--max-s", type=float, default=40.0, help="(0, 120]")
     ap.add_argument("--max-start-gap", type=float, default=0.10, help="rad, any joint, first policy target after the start ramp vs the ramp end, (0, 0.3]")
     ap.add_argument("--ramp-vel", type=float, default=0.25, help="rad/s of the start ramp to the first policy target, (0, 0.5]")
-    ap.add_argument("--max-ramp-gap", type=float, default=0.25, help="rad, refuse when the first policy target is farther; the ramp must also fit in 1 s, (0, 0.3]")
+    # 11.20 user: start from wherever the grasp ended (path F) - the demos did not depend on one start pose
+    ap.add_argument("--max-ramp-gap", type=float, default=0.6, help="rad, refuse when the first policy target is farther, (0, 1.0]")
+    ap.add_argument("--max-ramp-s", type=float, default=3.0, help="s, refuse when the start ramp would take longer, (0, 4]")
     ap.add_argument("--max-vel", type=float, default=1.0, help="rad/s per joint on the published target, (0, 1.5]")
     ap.add_argument("--max-track-err", type=float, default=0.25, help="rad, abort when max|target - measured| exceeds")
     ap.add_argument("--max-head-vel", type=float, default=60.0, help="deg/s per head axis (16-dim ckpt), (0, 60] (the head driver caps at 60)")
-    ap.add_argument("--max-head-start-gap", type=float, default=10.0, help="deg, head first action vs measured, (0, 30]")
+    ap.add_argument("--max-head-start-gap", type=float, default=30.0, help="deg, head first action vs measured, (0, 30]")
     ap.add_argument("--temporal-ensemble", type=float, default=0.0,
                     help="ACT temporal ensembling coeff passed to the server (0 = off, e.g. 0.01); smooths chunk-boundary jumps")
     ap.add_argument("--state-topic", default="/pd_state_broadcaster/joint_states", help="or /joint_states")
@@ -394,7 +397,8 @@ def main() -> int:
     if not args.ckpt:
         raise SystemExit("--ckpt is required")
     for name, v, top in (("--max-vel", args.max_vel, 1.5), ("--max-start-gap", args.max_start_gap, 0.3),
-                         ("--ramp-vel", args.ramp_vel, 0.5), ("--max-ramp-gap", args.max_ramp_gap, 0.3),
+                         ("--ramp-vel", args.ramp_vel, 0.5), ("--max-ramp-gap", args.max_ramp_gap, 1.0),
+                         ("--max-ramp-s", args.max_ramp_s, 4.0),
                          ("--max-s", args.max_s, 120.0), ("--max-track-err", args.max_track_err, 1.0),
                          ("--max-head-vel", args.max_head_vel, 60.0), ("--max-head-start-gap", args.max_head_start_gap, 30.0)):
         if not 0 < v <= top:
@@ -587,7 +591,10 @@ def main() -> int:
             hg = check_start_gap(np.rad2deg(a0[14:]), np.rad2deg(q[14:]), args.max_head_start_gap,
                                  "deg (--max-head-start-gap)", HEAD)
             print(f"[bridge] head start gap {hg:.1f} deg")
-        ramp = ramp_targets(q[:14], a0[:14], args.ramp_vel, DT, args.max_ramp_gap)
+        ramp = ramp_targets(q[:14], a0[:14], args.ramp_vel, DT, args.max_ramp_gap, args.max_ramp_s)
+        if n_dim == 16:   # the neck needs its own time at HEAD_RAMP_DEG_S: the arm waits at a0 until it is there
+            nh = int(np.ceil(float(np.rad2deg(np.abs(a0[14:] - q[14:])).max()) / (min(HEAD_RAMP_DEG_S, args.max_head_vel) * DT)))
+            ramp += [a0[:14]] * max(0, nh - len(ramp))
         print(f"[bridge] start ramp {float(np.abs(a0[:14] - q[:14]).max()):.3f} rad in {len(ramp)} steps "
               f"({len(ramp) * DT:.2f} s at <= {args.ramp_vel} rad/s)")
         q_ramp0 = q.copy()
@@ -595,8 +602,7 @@ def main() -> int:
         for i, arm in enumerate(ramp, 1):
             if stop.is_set():
                 break
-            # head moves at <= --max-head-vel; if the arm ramp is shorter, the policy loop's head clip finishes it
-            hstep = np.deg2rad(args.max_head_vel) * DT * i
+            hstep = np.deg2rad(min(HEAD_RAMP_DEG_S, args.max_head_vel)) * DT * i
             target = arm if n_dim == 14 else np.concatenate([arm, q_ramp0[14:] + np.clip(a0[14:] - q_ramp0[14:], -hstep, hstep)])
             q, _, tq, ti = inputs()
             sa, ia = fresh(tq, ti)
