@@ -64,6 +64,16 @@ def _sigterm_to_interrupt(signum, frame) -> None:  # noqa: ARG001
     raise KeyboardInterrupt
 
 
+def _sighup_to_interrupt(signum, frame) -> None:  # noqa: ARG001
+    # 11.20: on the vision PC the console runs this head over ssh -tt. If that ssh drops
+    # (console killed, LAN cut) the pty hangs up: send the cleanup's prints to /dev/null
+    # (the pty is gone, writing would raise EIO) and run the same cleanup as Ctrl+C.
+    devnull = os.open(os.devnull, os.O_WRONLY)
+    os.dup2(devnull, 1)
+    os.dup2(devnull, 2)
+    raise KeyboardInterrupt
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--rig-config", type=Path, default=DEFAULT_RIG_CONFIG)
@@ -153,6 +163,7 @@ def main(argv: list[str] | None = None) -> None:
     tracker = build_tracker(args)
     log_file = None if args.no_log else open_log(args.log_dir, os.environ.get(STATION_ENV, ""))
     signal.signal(signal.SIGTERM, _sigterm_to_interrupt)
+    signal.signal(signal.SIGHUP, _sighup_to_interrupt)
     unlock = args.unlock or ("key" if sys.stdin.isatty() else "auto")
     tracker.start()
     alert = False

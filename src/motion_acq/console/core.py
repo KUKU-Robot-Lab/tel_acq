@@ -21,7 +21,7 @@ import threading
 import time
 from pathlib import Path
 
-from motion_acq.console import gates, phases, units
+from motion_acq.console import gates, layout, phases, units
 from motion_acq.console.direction import DirectionCheck
 from motion_acq.console.probes import LatestUdp, Probes, adb_path, ros_state, run
 from motion_acq.console.supervisor import Supervisor, _same_process, left_behind, stop_left_behind
@@ -100,6 +100,9 @@ class Console:
         if self.left_behind:
             self.event("bad", "이전 콘솔이 남긴 프로세스: " + ", ".join(
                 f"{e['key']} (PID {e['pid']})" for e in self.left_behind))
+        if station.name == layout.LOCK["station"] and station.vision:
+            for problem in layout.code_problems(station):  # 11.20 wiring lock, no IO
+                self.event("bad", "배선 잠금 위반: " + problem)
 
     # -- bookkeeping -------------------------------------------------------------------
     def event(self, level: str, text: str) -> None:

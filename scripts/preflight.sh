@@ -21,6 +21,15 @@ step() { printf '\n\e[1m%s\e[0m\n' "$1"; }
 
 echo "macq 콘솔 시작 전 점검 (station: $STATION)"
 
+step "0-0. 배선 잠금 (11.20: 목 U2D2=4090, 콘솔·녹화=5090, 두 PC 같은 코드)"
+if [ "$STATION" = "arm4090" ]; then
+  LAYOUT=$(cd "$ROOT" && env -u PYTHONPATH .venv/bin/python -m motion_acq.console.layout 2>&1)
+  if [ -z "$LAYOUT" ]; then ok "배선·코드 잠금 그대로"
+  else while IFS= read -r line; do bad "$line"; done <<< "$LAYOUT"
+       note "U2D2 를 5090 으로 옮기거나 목 실행 코드를 바꾸지 말 것 (src/motion_acq/console/layout.py 맨 위)"
+  fi
+fi
+
 step "0-1. s2r 쪽이 팔·목을 놓았나"
 p=$(pgrep -af "[r]os2_control_node|[o]penarm.bimanual")
 [ -z "$p" ] && ok "팔 bringup 없음 (CAN 비어 있음)" \
