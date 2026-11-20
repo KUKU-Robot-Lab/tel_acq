@@ -16,11 +16,12 @@ import json
 import os
 import secrets
 import string
+import subprocess
 import threading
 import time
 from pathlib import Path
 
-from motion_acq.console import gates, phases, units
+from motion_acq.console import gates, layout, phases, units
 from motion_acq.console.direction import DirectionCheck
 from motion_acq.console.probes import LatestUdp, Probes, adb_path, ros_state, run
 from motion_acq.console.supervisor import Supervisor, _same_process, left_behind, stop_left_behind
@@ -29,9 +30,12 @@ from motion_acq.console.units import ROOT, Launch, Station, UnitError
 SPACE_UNITS = ("record", "arm", "arm_right", "arm_left", "head")
 ALLOWED_KEYS = {" ", "r", "q", "h", "\x1b", "\n", "y\n", "n\n"}
 CONFIRM_TTL_S = 120.0
+HEADSET_VIEW_KO = {"pip": "방 + 로봇캠(작은 창)", "camera": "로봇캠", "passthrough": "방(패스스루)"}
 DEFAULT_SETTINGS = {"user": "", "arm_side": "right", "scale": units.DEFAULT_SCALE,
                     "task": "teleop demonstration", "episodes": 10, "solo_s": 60,
-                    "webxr_arm_ok": ""}  # set once by the direction check: arms may follow the headset view
+                    "webxr_arm_ok": "",  # set once by the direction check: arms may follow the headset view
+                    "headset_view": "pip",  # 11.02 user: console toggle; default room + small head camera window
+                    "head_mirror": False}  # 11.03 user: neck card toggle; pan mirrors for an operator facing the robot
 SENSECOM = ROOT / "ros_ws/install/senseglove_com/share/senseglove_com/Linux/SenseCom_Linux_Latest/SenseCom.x86_64"
 HAND_NODE_VISIBLE_S = 20.0
 HAND_LINK_NOTE = (" 손: 노드가 꺼진 채 먼저 뜨고, 팔이 손을 주먹으로 쥔 뒤 차렷 -> 홈. 홈에서 손이 펴지면 1 초 동안 "
@@ -88,13 +92,17 @@ class Console:
         self.pending: dict[str, tuple[str, Launch, float]] = {}  # key -> (token, launch, time)
         self.lock = threading.RLock()
         self.probes = Probes(station, lambda: self.mode) if probes else None
-        self.head_udp = LatestUdp(units.CONSOLE_HEAD_PORT) if listen and station.has_head else None
+        self.head_udp = (LatestUdp(units.CONSOLE_HEAD_PORT, "0.0.0.0" if station.vision else "127.0.0.1")
+                         if listen and station.has_head else None)
         self.hand_udp = ({side: LatestUdp(units.CONSOLE_HAND_PORTS[side]) for side in station.hands}
                          if listen else {})
         self.direction = DirectionCheck(ROOT / units.STATIONS_DIR / f"{station.name}.yaml")
         if self.left_behind:
             self.event("bad", "이전 콘솔이 남긴 프로세스: " + ", ".join(
                 f"{e['key']} (PID {e['pid']})" for e in self.left_behind))
+        if station.name == layout.LOCK["station"] and station.vision:
+            for problem in layout.code_problems(station):  # 11.20 wiring lock, no IO
+                self.event("bad", "배선 잠금 위반: " + problem)
 
     # -- bookkeeping -------------------------------------------------------------------
     def event(self, level: str, text: str) -> None:
@@ -170,13 +178,13 @@ class Console:
         """also_running: units the same approval starts before this one (record: their streams)."""
         st, mode, s = self.station, self.mode, self.settings
         if key == "quest_view":
-            return units.quest_view(st, mode)
+            return units.quest_view(st, mode, str(self.settings["headset_view"]))
         if key == "mock_quest":
             if mode == "real":
                 raise UnitError("가짜 Quest 는 fake 모드에서만")
             return units.mock_quest(st)
         if key == "head":
-            return units.head(st, mode)
+            return units.head(st, mode, bool(s["head_mirror"]))
         if key == "arm":
             return units.arm(st, mode, str(s["arm_side"]), float(s["scale"]))
         if key in ("arm_right", "arm_left"):
@@ -185,7 +193,11 @@ class Console:
             # 10.12: [혼자 녹화] built the recorder before it started the neck and hands -> --no-sidecars
             streams = units.record_streams(st, set(self.sup.running()) | set(also_running))
             out = ROOT / "outputs" / f"{st.name}_{time.strftime('%Y%m%d_%H%M%S')}"
-            cameras = st.cameras if self.sup.is_running("quest_view") else ()
+            # bumsu 11.16: the head camera only through quest-view; wrist D405s (opencv) on their own, real mode only
+            cameras = tuple(c for c in st.cameras if (self.sup.is_running("quest_view")
+                            if st.camera_type(c) == "quest-view" else mode == "real"))
+            if units.real_vision(st, mode):  # bumsu 11.18: the vision PC records the cameras (record_video)
+                cameras = ()
             return units.record(st, mode, str(s["arm_side"]), float(s["scale"]), streams=streams,
                                 task=str(s["task"]), episodes=int(s["episodes"]), output_dir=out, cameras=cameras)
         if key.startswith("hand_"):
@@ -341,19 +353,47 @@ class Console:
         return self._spawn(launches[0], confirmed=launches[0].moves_robot)
 
     def _spawn(self, launch: Launch, *, confirmed: bool = False) -> dict:
+        if launch.key == "record" and units.real_vision(self.station, self.mode):
+            video = self._start_record_video(launch)
+            if not video["ok"]:
+                return video
         with self.lock:
             if self.closing:
                 return {"ok": False, "error": "콘솔이 종료 중이다"}
             try:
                 child = self.sup.start(launch.key, list(launch.argv), cwd=ROOT, env={**os.environ, **launch.env},
-                                       pty=launch.pty)
+                                       pty=launch.pty, remote=launch.remote)
             except (RuntimeError, OSError, ValueError) as exc:
+                if launch.key == "record":
+                    self.sup.stop("record_video")  # no recorder: do not leave the cameras recording
                 return {"ok": False, "error": str(exc)}
             if launch.key in SPACE_UNITS:
                 self.space_target = launch.key
         self.intent("start", key=launch.key, confirmed=confirmed, command=launch.display(), pid=child.pid)
         self.event("info", f"{launch.title} 시작 (PID {child.pid})")
         return {"ok": True, "pid": child.pid}
+
+    def _start_record_video(self, record: Launch) -> dict:
+        """bumsu 11.18: the cameras on the vision PC record next to the recorder, into <its folder>_video,
+        and stop when the recorder ends (Q, [정지], [모두 정지], solo): a watcher, so every path is covered."""
+        out = Path(record.argv[record.argv.index("--output-dir") + 1]).name + "_video"
+        if not self.sup.is_running("record_video"):
+            try:
+                reply = self._spawn(units.record_video(self.station, self.mode, out))
+            except UnitError as exc:
+                return {"ok": False, "error": f"영상 녹화: {exc}"}
+            if not reply["ok"]:
+                return {"ok": False, "error": f"영상 녹화를 못 켰다: {reply['error']}"}
+
+        def follow() -> None:
+            time.sleep(5.0)  # the recorder is started right after this returns
+            while self.sup.is_running("record"):
+                time.sleep(1.0)
+            if self.sup.stop("record_video"):
+                self.event("info", "녹화가 끝나 영상 녹화도 정지")
+
+        threading.Thread(target=follow, daemon=True, name="console-record-video").start()
+        return {"ok": True}
 
     # -- stopping and keys ------------------------------------------------------------------
     def stop(self, key: str) -> dict:
@@ -447,6 +487,10 @@ class Console:
         if kind == "solo_stop":
             self._solo_stop.set()
             return {"ok": True}
+        if kind == "headset_view":
+            return self._headset_view(arg)
+        if kind == "head_mirror":
+            return self._head_mirror(arg)
         if kind == "quest" and arg == "front":
             return self._job("front", self._quest_front)
         if kind == "glove" and arg == "connect":
@@ -822,8 +866,13 @@ class Console:
                 raise RuntimeError(" / ".join(problems))
             from motion_acq.quest_view.link import adb_env
 
-            run([adb_path(), "forward", "--remove", "tcp:65432"], timeout=5, env=adb_env())
-            result = self._spawn(units.quest_view(self.station, self.mode))
+            if units.real_vision(self.station, self.mode):  # the HandUMI forward lives on the vision PC's adb
+                # shortcut: no ANDROID_SERIAL there; fails quietly if the headset is on USB and Wi-Fi at once.
+                run(list(units.remote_argv(self.station, ("bash", "-c", 'a=$(command -v adb || echo "$HOME/opt/'
+                                           'platform-tools/adb"); "$a" forward --remove tcp:65432'), tty=False)), 8)
+            else:
+                run([adb_path(), "forward", "--remove", "tcp:65432"], timeout=5, env=adb_env())
+            result = self._spawn(units.quest_view(self.station, self.mode, str(self.settings["headset_view"])))
             if not result.get("ok"):
                 raise RuntimeError(result.get("error", "quest-view"))
         deadline = time.time() + 15
@@ -869,11 +918,44 @@ class Console:
         topics = ros.get("glove_topics") or {}
         return [side for side in self.station.hands if not topics.get(side)]
 
+    def _head_mirror(self, arg: str) -> dict:
+        """11.03 user: mirror the neck pan for an operator facing the robot. Saved in the settings and
+        read when the head starts, so a running head keeps its mode until it is restarted (switching
+        mid-follow would swing the head to the other side)."""
+        if arg not in ("on", "off"):
+            return {"ok": False, "error": "거울 모드는 on / off"}
+        with self.lock:
+            self.settings = {**self.settings, "head_mirror": arg == "on"}
+            self._settings_path().write_text(json.dumps(self.settings, ensure_ascii=False, indent=1))
+        state = "켬: 내가 왼쪽을 보면 로봇은 (마주 본) 내 왼쪽으로" if arg == "on" else "끔: 로봇 기준 같은 방향으로"
+        if self.sup.is_running("head"):
+            return {"ok": True, "text": f"목 거울 모드 {state}. 목을 정지 후 다시 시작하면 적용"}
+        return {"ok": True, "text": f"목 거울 모드 {state}"}
+
+    def _headset_view(self, view: str) -> dict:
+        """11.02 user: what the headset shows, the room (passthrough) or the head camera. Kept in the
+        settings (the next quest-view starts with it) and sent to a running quest-view without a restart.
+        The recorder gets the camera frames either way."""
+        from motion_acq.console import probes
+
+        if view not in units.HEADSET_VIEWS:
+            return {"ok": False, "error": f"화면은 {units.HEADSET_VIEWS} 중 하나"}
+        with self.lock:
+            self.settings = {**self.settings, "headset_view": view}
+            self._settings_path().write_text(json.dumps(self.settings, ensure_ascii=False, indent=1))
+        if not self.sup.is_running("quest_view"):
+            return {"ok": True, "text": "저장: 다음 [연결]부터"}
+        reply = probes.view_request(view)
+        if not (reply or {}).get("ok"):
+            return {"ok": False, "error": f"quest-view 가 화면을 못 바꿨다: {(reply or {}).get('text', '답 없음')}"}
+        return {"ok": True, "text": "헤드셋 화면: " + HEADSET_VIEW_KO[view]}
+
     def _direction(self, arg: str) -> dict:
         if arg == "on":
             if gates.quest_source(self) not in ("view", "mock"):
                 return {"ok": False, "error": "방향 확인은 헤드셋 영상 모드(또는 가짜 Quest)에서: 먼저 [연결]·[시작]"}
-            self.direction.start()
+            vision = units.real_vision(self.station, self.mode)
+            self.direction.start(vision["host"] if vision else None)
         elif arg == "off":
             self.direction.stop()
         elif arg == "rebase":
@@ -904,8 +986,10 @@ class Console:
                  {"name": "로봇 팔", "ok": not arms, "detail": "팔 원격조작을 먼저 정지" if arms
                   else {"right": "오른팔", "left": "왼팔", "both": "양팔"}[str(self.settings["arm_side"])]}]
         if st.cameras:
+            video_pc = units.real_vision(st, self.mode)
             items.append({"name": "카메라 영상", "ok": "quest_view" in running,
-                          "detail": "quest-view 영상" if "quest_view" in running else "Quest [연결] 필요"})
+                          "detail": ("Quest [연결] 필요" if "quest_view" not in running else
+                                     f"영상 PC {video_pc['host']} 에서 녹화" if video_pc else "quest-view 영상")})
         if st.has_head:
             items.append({"name": "목", "ok": "head" in running, "detail": "실행 중" if "head" in running else "꺼짐"})
         for side in st.hands:
@@ -1022,9 +1106,16 @@ class Console:
             "direction": self.direction.snapshot(),
             "sensecom_installed": SENSECOM.exists(),
             "jobs": dict(self.jobs),
+            "head_mirror_running": self._head_mirror_running(),
             "solo": self.solo_state,
             "events": list(self.events)[-12:],
         }
+
+    def _head_mirror_running(self) -> bool | None:
+        """The mode the running head was started with (None: not running)."""
+        child = self.sup.get("head")
+        # the remote head (11.20) carries its args inside one ssh command string
+        return None if child is None or not child.alive() else any("--mirror" in a.split() for a in child.argv)
 
     def begin_shutdown(self) -> None:
         """No new starts from now on; every unit gets one SIGINT (safe pose)."""
@@ -1033,6 +1124,22 @@ class Console:
             self.pending.clear()
         self.direction.stop()
         self.stop_all()
+
+    def stop_gloves(self) -> str:
+        """Quit, after the units: the glove driver and SenseCom run detached from the supervisor
+        (nova2.sh setsid), so stop_all never reached them and they outlived the console (11.17 user)."""
+        if self.mode != "real" or not self.station.hands:
+            return ""
+        left = [k for k in self.sup.running() if k.startswith("hand_")]
+        if left:  # a hand node holds on frozen glove data: leave the gloves to it
+            return f"장갑 드라이버·SenseCom 을 남김: {', '.join(left)} 이 아직 돈다 (scripts/nova2.sh down)"
+        try:
+            out = subprocess.run(["bash", str(ROOT / "scripts" / "nova2.sh"), "down"], capture_output=True,
+                                 text=True, timeout=40)
+        except subprocess.TimeoutExpired:
+            return "scripts/nova2.sh down 이 40 s 안에 끝나지 않았다: 장갑 드라이버·SenseCom 확인"
+        text = " / ".join(line for line in (out.stdout + out.stderr).splitlines() if line.strip())
+        return f"장갑 정리{'' if out.returncode == 0 else ' 실패'}: {text}"
 
     def wait_all(self, timeout_s: float) -> list[str]:
         deadline = time.time() + timeout_s

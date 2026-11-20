@@ -171,3 +171,17 @@ def test_keyboard_listener_owns_esc_space_r_q():
     assert not stop.is_set()
     keys.press("\x1b")
     assert stop.is_set()
+
+
+def test_receiver_moves_a_remote_senders_clock_onto_this_pc():
+    """11.20: the head runs on the vision PC; its t_mono_s is that PC's clock."""
+    rx = SidecarReceiver(head_spec(), 0)
+    try:
+        offset_ns = 5_000_000_000  # vision PC booted 5 s later
+        for i, delay_ns in enumerate((3_000_000, 400_000, 1_200_000)):  # LAN delays; the fastest wins
+            t = 10.0 + i * 0.02
+            rx.push({"t_mono_s": t}, received_ns=int(t * 1e9) + offset_ns + delay_ns)
+        assert rx.clock_offset_ns == offset_ns + 400_000
+        assert rx.sample(int(10.04e9) + offset_ns, max_skew_ns=1_000_000) is not None
+    finally:
+        rx.close()

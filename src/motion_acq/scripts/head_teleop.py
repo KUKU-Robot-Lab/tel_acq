@@ -23,6 +23,7 @@ import signal
 import sys
 import threading
 import time
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
@@ -63,6 +64,16 @@ def _sigterm_to_interrupt(signum, frame) -> None:  # noqa: ARG001
     raise KeyboardInterrupt
 
 
+def _sighup_to_interrupt(signum, frame) -> None:  # noqa: ARG001
+    # 11.20: on the vision PC the console runs this head over ssh -tt. If that ssh drops
+    # (console killed, LAN cut) the pty hangs up: send the cleanup's prints to /dev/null
+    # (the pty is gone, writing would raise EIO) and run the same cleanup as Ctrl+C.
+    devnull = os.open(os.devnull, os.O_WRONLY)
+    os.dup2(devnull, 1)
+    os.dup2(devnull, 2)
+    raise KeyboardInterrupt
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--rig-config", type=Path, default=DEFAULT_RIG_CONFIG)
@@ -86,6 +97,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
              "auto: anchor after --auto-start-delay-s of HMD tracking (default otherwise).",
     )
     p.add_argument("--torque-off-on-exit", action="store_true")
+    p.add_argument("--mirror", action="store_true",
+                   help="Mirror pan for an operator facing the robot (turn left -> head turns to robot right).")
     return p.parse_args(argv)
 
 
@@ -137,10 +150,11 @@ def main(argv: list[str] | None = None) -> None:
     rate_hz = args.rate_hz if args.rate_hz is not None else config.rate_hz
     if not 0.0 < rate_hz <= MAX_RATE_HZ:
         raise SystemExit(f"head.rate_hz {rate_hz} is outside (0, {MAX_RATE_HZ:g}].")
-    retarget = config.retarget.with_axes(args.axes)
+    retarget = replace(config.retarget.with_axes(args.axes), mirror_pan=args.mirror)
     log.info(
-        "Head %s backend, axes=%s, pan window [%.1f, %.1f], tilt window [%.1f, %.1f] deg, %.0f Hz.",
+        "Head %s backend, axes=%s, pan window [%.1f, %.1f], tilt window [%.1f, %.1f] deg, %.0f Hz%s.",
         args.backend, args.axes, *config.pan_window, *config.tilt_window, rate_hz,
+        ", MIRROR pan" if args.mirror else "",
     )
     driver = HeadDriver(
         build_bus(args, config), config.hardware,
@@ -149,6 +163,7 @@ def main(argv: list[str] | None = None) -> None:
     tracker = build_tracker(args)
     log_file = None if args.no_log else open_log(args.log_dir, os.environ.get(STATION_ENV, ""))
     signal.signal(signal.SIGTERM, _sigterm_to_interrupt)
+    signal.signal(signal.SIGHUP, _sighup_to_interrupt)
     unlock = args.unlock or ("key" if sys.stdin.isatty() else "auto")
     tracker.start()
     alert = False

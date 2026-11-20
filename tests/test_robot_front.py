@@ -236,6 +236,22 @@ def test_below_level_the_camera_tilts_by_the_down_gain():
     assert step.command_tilt_deg == pytest.approx(71.8 - 72.8 - 2.0, abs=1e-3)
 
 
+def test_the_pitch_offset_lowers_the_camera_after_the_gain():
+    """11.02 user: offset -30 after the x2 gain; the operator's usual 19 deg down reaches ~68."""
+    rt = HeadRetargeter(make_config(
+        tilt=AxisConfig(home_deg=71.8, range_deg=15.0, range_pos_deg=75.8, sign=-1.0),
+        tilt_home_pitch_deg=-72.8, tilt_down_gain=2.0, tilt_pitch_offset_deg=-30.0))
+    assert rt.anchor(pose_from_yaw_pitch(0.0, 0.0), (-2.9, 71.8), 0.0, front_pose7=pose_from_yaw_pitch(0.0, 0.0))
+    step = rt.step(pose_from_yaw_pitch(0.0, 0.0), True, 0.02)  # level -> camera 30 down
+    assert step.command_tilt_deg == pytest.approx(71.8 - 72.8 + 30.0, abs=1e-3)
+    step = rt.step(pose_from_yaw_pitch(0.0, -19.0), True, 0.04)  # 19 down -> 68 down
+    assert step.command_tilt_deg == pytest.approx(71.8 - 72.8 + 68.0, abs=1e-3)
+    step = rt.step(pose_from_yaw_pitch(0.0, -40.0), True, 0.06)  # past the window: clamped
+    assert step.command_tilt_deg == pytest.approx(71.8 + 15.0)
+    with pytest.raises(ValueError):
+        make_config(tilt_pitch_offset_deg=-90.0)
+
+
 def test_the_down_gain_needs_a_robot_front():
     """Without a front (anchor-relative mode) the gain is not applied."""
     rt = HeadRetargeter(make_config(tilt_home_pitch_deg=-72.8, tilt_down_gain=2.0))
@@ -262,6 +278,7 @@ def test_the_station_neck_uses_the_absolute_pitch():
     config = head_config_from_section(data)
     assert config.retarget.tilt_home_pitch_deg == pytest.approx(-72.8)  # measured 10.12
     assert config.retarget.tilt_down_gain == pytest.approx(2.0)  # 10.12 user
+    assert config.retarget.tilt_pitch_offset_deg == pytest.approx(-30.0)  # 11.02 user
     assert config.tilt_window[0] < config.retarget.tilt.home_deg < config.tilt_window[1]
 
 

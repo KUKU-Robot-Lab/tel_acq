@@ -329,6 +329,7 @@ def test_session_log_has_step2_fields():
         "meas_pan_deg", "meas_tilt_deg",
     } <= rows[-1].keys()
     assert rows[-1]["state"] == "running"
+    assert rows[-1]["mirror"] is False
 
 
 # -- start and end pose = home ---------------------------------------------------

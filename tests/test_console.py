@@ -10,12 +10,13 @@ from pathlib import Path
 
 import pytest
 
-from motion_acq.console import phases, probes, units
+from motion_acq.console import core, phases, probes, units
 from motion_acq.console.core import Console
 from motion_acq.console.supervisor import Supervisor, left_behind
 from motion_acq.sidecar import parse_udp_targets
 
-ARM4090 = units.Station.load("arm4090")
+SPLIT = units.Station.load("arm4090")  # bumsu 11.18: Quest and cameras on the vision PC
+ARM4090 = units.Station("arm4090", {k: v for k, v in SPLIT.rig.items() if k != "vision"})  # one-PC layout
 ARM5080 = units.Station.load("arm5080")
 
 
@@ -491,12 +492,45 @@ def test_quest_view_sends_the_size_the_recorder_expects():
         assert argv[argv.index("--width") + 1] == "848" and argv[argv.index("--height") + 1] == "480"
 
 
+
+def test_head_mirror_toggle_is_kept_and_starts_the_head_mirrored(console):
+    """11.03 user: neck card mirror toggle, saved and applied when the head starts."""
+    assert "--mirror" not in console.build("head").argv  # default off
+    assert console.action("head_mirror:on")["ok"]
+    assert "--mirror" in console.build("head").argv
+    assert Console(ARM4090, "fake", log_root=console.log_root, probes=False, listen=False).settings["head_mirror"] is True
+    assert console.action("head_mirror:off")["ok"]
+    assert "--mirror" not in console.build("head").argv
+    assert not console.action("head_mirror:bogus")["ok"]
+    assert console.snapshot()["head_mirror_running"] is None  # head not running
+
+def test_headset_view_toggle_is_kept_and_sent_to_a_running_quest_view(console, monkeypatch):
+    """11.02 user: the console switches the headset between the room and the head camera."""
+    from motion_acq.console import probes
+
+    argv = console.build("quest_view").argv
+    assert argv[argv.index("--view") + 1] == "pip"  # default (11.02 user: room + robot camera window)
+    assert console.action("headset_view:camera")["ok"]  # not running: saved for the next start
+    argv = console.build("quest_view").argv
+    assert argv[argv.index("--view") + 1] == "camera"
+    assert Console(ARM4090, "fake", log_root=console.log_root, probes=False, listen=False).settings["headset_view"] == "camera"
+    sent = []
+    monkeypatch.setattr(console.sup, "is_running", lambda key: key == "quest_view")
+    monkeypatch.setattr(probes, "view_request", lambda view, timeout=2.0: sent.append(view) or {"ok": True, "view": view})
+    assert console.action("headset_view:passthrough")["ok"] and sent == ["passthrough"]
+    assert console.action("headset_view:pip")["ok"] and sent == ["passthrough", "pip"]
+    monkeypatch.setattr(probes, "view_request", lambda view, timeout=2.0: None)
+    assert not console.action("headset_view:camera")["ok"]  # quest-view did not answer
+    assert not console.action("headset_view:bogus")["ok"]
+
+
 def test_record_takes_the_head_camera_from_quest_view(tmp_path):
     launch = units.record(ARM4090, "real", "both", 0.5, streams={"head": 47101}, task="t", episodes=1,
                           output_dir=tmp_path, cameras=("head",))
     argv = list(launch.argv)
     assert "--skip-cameras" not in argv and argv[argv.index("--cameras") + 1] == "head"
-    assert ARM4090.cameras == ("head",) and ARM5080.cameras == ()
+    assert ARM4090.cameras == ("head", "right_wrist", "left_wrist") and ARM5080.cameras == ()
+    assert ARM4090.camera_type("head") == "quest-view" and ARM4090.camera_type("right_wrist") == "opencv"
 
 
 def test_quest_source_follows_the_mode(console, monkeypatch):
@@ -974,3 +1008,131 @@ def test_solo_length_is_a_setting():
     from motion_acq.console import core
 
     assert core.DEFAULT_SETTINGS["solo_s"] == 60
+
+
+def test_record_takes_the_wrist_cameras_without_quest_view(tmp_path, monkeypatch):
+    """bumsu 11.16: wrist D405s record in real mode even when quest-view is off; fake mode opens no camera."""
+    for mode, quest_view, expected in (("real", False, "right_wrist,left_wrist"),
+                                       ("real", True, "head,right_wrist,left_wrist"),
+                                       ("fake", True, "head"), ("fake", False, None)):
+        console = Console(ARM4090, mode, log_root=tmp_path / f"{mode}{quest_view}", probes=False, listen=False)
+        monkeypatch.setattr(console.sup, "is_running", lambda key, qv=quest_view: qv and key == "quest_view")
+        argv = console.build("record").argv
+        got = argv[argv.index("--cameras") + 1] if "--cameras" in argv else None
+        assert got == expected, (mode, quest_view, got)
+
+
+def test_quit_stops_gloves_only_in_real_mode_and_after_the_hands(tmp_path, monkeypatch):
+    calls = []
+    monkeypatch.setattr(core.subprocess, "run", lambda argv, **kw: calls.append(argv) or
+                        core.subprocess.CompletedProcess(argv, 0, "SenseCom stopped\n", ""))
+    assert Console(ARM4090, "fake", log_root=tmp_path / "f", probes=False, listen=False).stop_gloves() == ""
+    real = Console(ARM4090, "real", log_root=tmp_path / "r", probes=False, listen=False)
+    monkeypatch.setattr(real.sup, "running", lambda: ["hand_right"])
+    assert "남김" in real.stop_gloves() and not calls
+    monkeypatch.setattr(real.sup, "running", lambda: [])
+    assert real.stop_gloves() == "장갑 정리: SenseCom stopped"
+    assert calls[0][-1] == "down"
+
+
+# -- bumsu 11.18: Quest and cameras on the vision PC ------------------------------------------------
+
+def _remote_command(argv) -> str:
+    assert argv[0] == "ssh" and "BatchMode=yes" in argv and argv[-2] == "user@192.168.0.40"
+    return argv[-1]
+
+
+def test_vision_pc_is_used_in_real_mode_only():
+    assert SPLIT.vision["host"] == "192.168.0.40" and ARM4090.vision is None
+    real = units.quest_view(SPLIT, "real")
+    assert real.remote and real.pty and real.argv[1] == "-tt"
+    command = _remote_command(real.argv)
+    assert command.startswith('cd "$HOME"/bumsu/motion_acq_vision && exec env ')
+    assert "MACQ_STATION=arm4090" in command and "PYTHONUNBUFFERED=1" in command
+    assert ".venv/bin/macq quest-view" in command and "--bind 192.168.0.40 --allow 192.168.0.50" in command
+    fake = units.quest_view(SPLIT, "fake")
+    assert not fake.remote and fake.argv[0] == units.MACQ and "--bind" not in fake.argv
+
+
+def test_vision_pc_poses_for_head_arms_and_recorder(tmp_path):
+    head = units.head(SPLIT, "real")  # 11.20 user: the neck U2D2 stays on the vision PC (s2r layout)
+    assert head.remote and head.pty and head.moves_robot
+    command = _remote_command(head.argv)
+    assert ".venv/bin/macq head --backend real" in command
+    assert ("--udp-target 192.168.0.40:47121 --udp-target 192.168.0.50:47131 --udp-target 192.168.0.50:47101 "
+            "--quest-ip 192.168.0.40") in command
+    fake_head = units.head(SPLIT, "fake")
+    assert not fake_head.remote and fake_head.argv[0] == units.MACQ
+    record = units.record(SPLIT, "real", "both", 0.5, streams={}, task="t", episodes=1, output_dir=tmp_path)
+    assert record.argv[record.argv.index("--quest-ip") + 1] == "192.168.0.40" and "--skip-cameras" in record.argv
+    assert "--quest-ip" not in units.head(SPLIT, "fake").argv
+    assert "--quest-ip" not in units.arm(SPLIT, "fake", "right", 0.5).argv
+
+
+def test_quest_tasks_and_record_video_run_on_the_vision_pc():
+    task = units.quest_task(SPLIT, "page")
+    assert not task.remote and task.argv[1] == "-T"
+    assert _remote_command(task.argv).endswith("bash scripts/quest_usb.sh page")
+    video = units.record_video(SPLIT, "real", "arm4090_20261118_100000_video")
+    assert video.remote and not video.moves_robot
+    assert _remote_command(video.argv).endswith(".venv/bin/macq record-video --cameras head,right_wrist,left_wrist "
+                                                "--output-dir outputs/arm4090_20261118_100000_video "
+                                                "--control-port 47130")
+    with pytest.raises(units.UnitError):
+        units.record_video(SPLIT, "fake", "x")
+    with pytest.raises(units.UnitError):
+        units.record_video(ARM4090, "real", "x")
+
+
+def test_remote_stop_is_ctrl_c_on_the_pty(tmp_path):
+    """ssh -tt forwards Ctrl+C as SIGINT; a SIGINT to ssh itself would only drop the link."""
+    sup = Supervisor(tmp_path, tmp_path / "running.json")
+    script = ("import signal, sys, time, tty\n"
+              "signal.signal(signal.SIGINT, signal.SIG_IGN)\n"  # stands in for ssh: ignores the group SIGINT
+              "tty.setraw(sys.stdin.fileno())\n"  # and, like ssh -tt, passes Ctrl+C through as a byte
+              "print('ready', flush=True)\n"
+              "c = sys.stdin.read(1)\n"
+              "print('got', repr(c), flush=True)\n")
+    child = sup.start("quest_view", [sys.executable, "-c", script], cwd=tmp_path, env={}, pty=True, remote=True)
+    assert _wait(lambda: "ready" in sup.log_tail("quest_view"))
+    assert sup.stop("quest_view") is True and sup.stop("quest_view") is False
+    assert _wait(lambda: not child.alive())
+    assert "got '\\x03'" in " ".join(sup.log_tail("quest_view"))
+
+
+def test_record_in_split_mode_has_no_cameras_and_starts_record_video(tmp_path, monkeypatch):
+    console = Console(SPLIT, "real", log_root=tmp_path, probes=False, listen=False)
+    monkeypatch.setattr(console.sup, "is_running", lambda key: key == "quest_view")
+    monkeypatch.setattr(console.sup, "running", lambda: ["quest_view"])
+    launch = console.build("record")
+    assert "--cameras" not in launch.argv and "--skip-cameras" in launch.argv
+    i = launch.argv.index("--video-control")  # 11.19: the vision PC cuts video episodes where the recorder does
+    assert launch.argv[i + 1] == "192.168.0.40:47130"
+    started = []
+    monkeypatch.setattr(console, "_spawn", lambda l, confirmed=False: started.append(l) or {"ok": True})
+    assert console._start_record_video(launch)["ok"]
+    out = Path(launch.argv[launch.argv.index("--output-dir") + 1]).name
+    assert started[0].key == "record_video" and f"outputs/{out}_video" in started[0].argv[-1]
+    camera = next(i for i in console.record_checklist() if i["name"] == "카메라 영상")
+    assert camera["ok"] and "192.168.0.40" in camera["detail"]
+
+
+def test_quest_view_url_follows_the_mode(monkeypatch):
+    monkeypatch.setattr(probes, "_VISION", (SPLIT, lambda: "real"))
+    assert probes.quest_view_url() == "http://192.168.0.40:8787"
+    monkeypatch.setattr(probes, "_VISION", (SPLIT, lambda: "fake"))
+    assert probes.quest_view_url() == probes.QUEST_VIEW_URL
+
+
+def test_remote_quest_probe_parses_the_vision_pc_reply(monkeypatch):
+    monkeypatch.setattr(probes, "run", lambda argv, timeout=5.0, env=None: 'noise\n[{"ready": true, "text": "ok"}, null]\n')
+    assert probes.remote_quest(SPLIT) == ({"ready": True, "text": "ok"}, None)
+    monkeypatch.setattr(probes, "run", lambda argv, timeout=5.0, env=None: "")
+    quest, port = probes.remote_quest(SPLIT)
+    assert quest["ready"] is False and "ssh" in quest["text"] and port is None
+
+
+def test_remote_head_mirror_is_seen_in_the_ssh_command():
+    """11.20: the split head's --mirror sits inside the ssh command string."""
+    argv = units.head(SPLIT, "real", mirror=True).argv
+    assert "--mirror" not in argv and any("--mirror" in a.split() for a in argv)

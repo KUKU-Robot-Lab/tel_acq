@@ -132,7 +132,7 @@ def _head_blockers(console) -> list[str]:
     if "exists" not in port:
         return [f"머리 포트 확인 실패: {port.get('error', '아직 못 읽음')}"]
     if not port["exists"]:
-        return [f"머리 포트 없음: {port.get('path', '?')}"]
+        return [f"머리 포트 없음: {port.get('path', '?')}" + (f" ({port['host']} 에 U2D2 를 꽂는다)" if port.get("host") else "")]
     if port.get("holders"):
         return [f"머리 포트를 PID {port['holders']} 가 사용 중(s2r 머리 노드?)"]
     return []

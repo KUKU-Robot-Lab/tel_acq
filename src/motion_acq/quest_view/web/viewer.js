@@ -27,7 +27,7 @@ function connect() {
       if (msg.type === "status") {
         headStatus = msg.head; headAge = msg.head_age_s; frontStatus = msg.front || null;
         if (msg.view) viewMode = msg.view;
-        if ((msg.camera_on === false || viewMode !== "camera") && latestImage) {  // the camera closed: no stale picture
+        if ((msg.camera_on === false || viewMode === "passthrough") && latestImage) {  // the camera closed: no stale picture
           latestImage.close(); latestImage = null; imageSeq += 1;
         }
         if (!xrSession) {  // page preview: keep the status visible even without camera frames
@@ -50,7 +50,7 @@ function connect() {
 }
 connect();
 
-// ---- status text (same drawing for the page preview and the headset overlay) ----
+// ---- status text: page preview only (11.02 user: no text in the headset, it covered the view) ----
 function fmt(v) { return (v === null || v === undefined) ? "-" : (v >= 0 ? "+" : "") + v.toFixed(1); }
 
 function statusLines() {
@@ -94,11 +94,7 @@ let gl = null;
 let program = null;
 let quadBuffer = null;
 let videoTex = null;
-let overlayTex = null;
 let uploadedSeq = -1;
-const overlay = document.createElement("canvas");
-overlay.width = 1024; overlay.height = 160;
-const overlayCtx = overlay.getContext("2d");
 let lastTime = null;
 // 10.11: one id per XR session and per recenter (the reference space moves at both); the server
 // drops the robot's front when it changes
@@ -207,9 +203,8 @@ function setupGl() {
   gl.bindBuffer(gl.ARRAY_BUFFER, quadBuffer);
   gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
   videoTex = makeTexture();
-  overlayTex = makeTexture();
   gl.enable(gl.BLEND);
-  // alpha written as-is: over the transparent passthrough clear the status strip stays 82 %
+  // alpha written as-is over the transparent passthrough clear
   gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
 }
 
@@ -276,7 +271,7 @@ function onXRFrame(time, frame) {
   // head camera head-locked 1.2 m ahead, status strip under it. Without camera frames
   // (neck not started) passthrough: only the status strip over the room.
   if (!viewer) return;
-  const look = frameLook(xrMode, latestImage !== null, viewMode);
+  const look = frameLook(xrMode, latestImage !== null, viewMode, !!(headStatus && headStatus.mirror));
   const layer = session.renderState.baseLayer;
   gl.bindFramebuffer(gl.FRAMEBUFFER, layer.framebuffer);
   gl.clearColor(...look.clear);
@@ -287,16 +282,14 @@ function onXRFrame(time, frame) {
     else gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([0, 0, 0, 255]));
     uploadedSeq = imageSeq;
   }
-  overlayCtx.clearRect(0, 0, overlay.width, overlay.height);
-  drawStatus(overlayCtx, 0, 0, overlay.width, overlay.height);
-  gl.bindTexture(gl.TEXTURE_2D, overlayTex);
-  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, overlay);
   for (const view of viewer.views) {
     const vp = layer.getViewport(view);
     gl.viewport(vp.x, vp.y, vp.width, vp.height);
     // the video quad keeps the image aspect (848x480: 0.80 x 0.45 m at 1.2 m)
-    const aspect = latestImage ? latestImage.width / latestImage.height : 4 / 3;
+    const aspect = (latestImage ? latestImage.width / latestImage.height : 4 / 3) * (look.flipX ? -1 : 1);
     if (look.camera) drawQuad(videoTex, quadMatrix(view.projectionMatrix, 0, 0.05, -1.2, 0.45 * aspect, 0.45));
-    drawQuad(overlayTex, quadMatrix(view.projectionMatrix, 0, -0.48, -1.2, 0.6, 0.094));
+    // pip (11.02 user): the quad spans -1..1, so 0.60 x 0.34 m at 1.2 m (1/7 of the full screen),
+    // bottom right (x 0.15..0.75, y -0.37..-0.03)
+    else if (look.pip) drawQuad(videoTex, quadMatrix(view.projectionMatrix, 0.45, -0.2, -1.2, 0.17 * aspect, 0.17));
   }
 }

@@ -131,14 +131,25 @@ class RetargetConfig:
     # HMD's (above level stays 1:1). The first solo run looked at most 36 deg down while the
     # table needs the camera ~73 deg down; 2.0 maps 36 -> 72.
     tilt_down_gain: float = 1.0
+    # 11.02 user: added to the camera pitch after the gain (< 0 = further down). The 11.02 recording
+    # held the HMD ~19 deg down, so the camera sat ~39 deg down and the table hung off the frame
+    # bottom; -30 puts that posture at ~68 deg, near the home table view.
+    tilt_pitch_offset_deg: float = 0.0
+    # 11.03 user: mirror mode for an operator facing the robot. The operator turning to their own
+    # left turns the head to the robot's right (the same side from where the operator stands), like
+    # a mirror. Pan only: tilt (up/down) is the same either way.
+    mirror_pan: bool = False
 
     def __post_init__(self) -> None:
         if not 1.0 <= self.tilt_down_gain <= 3.0:
             raise ValueError(f"tilt_down_gain {self.tilt_down_gain} must be within [1, 3].")
+        if not -60.0 <= self.tilt_pitch_offset_deg <= 30.0:
+            raise ValueError(f"tilt_pitch_offset_deg {self.tilt_pitch_offset_deg} must be within [-60, 30].")
 
     def camera_pitch_deg(self, hmd_pitch_deg: float) -> float:
-        """Absolute mode: the camera pitch the HMD pitch asks for (down scaled by tilt_down_gain)."""
-        return hmd_pitch_deg * self.tilt_down_gain if hmd_pitch_deg < 0.0 else hmd_pitch_deg
+        """Absolute mode: the camera pitch the HMD pitch asks for (down scaled by tilt_down_gain, then offset)."""
+        scaled = hmd_pitch_deg * self.tilt_down_gain if hmd_pitch_deg < 0.0 else hmd_pitch_deg
+        return scaled + self.tilt_pitch_offset_deg
 
     def with_axes(self, axes: str) -> RetargetConfig:
         """Restrict to 'pan', 'tilt' or 'both' (staged hardware tests)."""
@@ -259,13 +270,17 @@ class HeadRetargeter:
             self._anchor_yaw, self._anchor_pitch = front[0], pitch_ref
             self._yaw_unwrapped = front[0] + rel_yaw
             self._last_raw_yaw, self._last_pitch = yaw, pitch
-            self._pan.anchor(self.config.pan.home_deg, t_s, start_deg=head_deg[0], relative_deg=rel_yaw)
+            self._pan.anchor(self.config.pan.home_deg, t_s, start_deg=head_deg[0], relative_deg=self._pan_in(rel_yaw))
             self._tilt.anchor(self.config.tilt.home_deg, t_s, start_deg=head_deg[1], relative_deg=rel_pitch)
             self.front = np.asarray(front_pose7, dtype=np.float64).copy()
         self._last_t = t_s
         self._hold_since = None
         self.state = HeadState.RUNNING
         return True
+
+    def _pan_in(self, rel_yaw: float) -> float:
+        """HMD yaw (relative to the front) -> the pan the head follows; mirror mode flips it."""
+        return -rel_yaw if self.config.mirror_pan else rel_yaw
 
     def _pitch_in(self, pitch: float, *, absolute: bool) -> float:
         """The HMD pitch the tilt follows: down-scaled only in absolute mode (robot front + home pitch)."""
@@ -323,7 +338,7 @@ class HeadRetargeter:
         self._last_pitch = pitch
         rel_yaw = self._yaw_unwrapped - self._anchor_yaw
         rel_pitch = self._pitch_in(pitch, absolute=self.front is not None) - self._anchor_pitch
-        pan_cmd = self._pan.step(rel_yaw, t_s, dt)
+        pan_cmd = self._pan.step(self._pan_in(rel_yaw), t_s, dt)
         tilt_cmd = self._tilt.step(rel_pitch, t_s, dt)
         return HeadStep(
             HeadState.RUNNING,

@@ -113,6 +113,7 @@ def head_config_from_section(data: dict[str, Any], *, from_station: bool = True)
         max_acceleration_deg_s2=float(limits.get("max_acceleration_deg_s2", 300.0)),
         tilt_home_pitch_deg=_home_pitch(data["tilt"]),
         tilt_down_gain=float(data["tilt"].get("down_gain", 1.0)),
+        tilt_pitch_offset_deg=float(data["tilt"].get("pitch_offset_deg", 0.0)),
     )
     return HeadConfig(
         port=str(data.get("port") or ""),

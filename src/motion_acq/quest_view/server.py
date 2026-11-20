@@ -61,8 +61,9 @@ NO_POSE_WARN_S = 10.0
 HEAD_FRESH_S = 2.0  # head records younger than this keep the camera open
 # What the headset shows while the camera runs (10.12 user): "passthrough" = the room through the Quest
 # cameras (the operator watches the robot directly, true depth), "camera" = the head camera picture.
+# "pip" (11.02 user) = the room plus the head camera as a small head-locked window (bottom right).
 # The recorder gets the camera frames either way.
-VIEWS = ("passthrough", "camera")
+VIEWS = ("passthrough", "camera", "pip")
 
 
 @dataclass
@@ -288,8 +289,13 @@ class HeadStatus(asyncio.DatagramProtocol):
             self.shared.head = record
 
 
-def build_app(shared: Shared, poses: PoseBroadcast, *, video_fps: float) -> web.Application:
+LOCAL = ("127.0.0.1", "::1")
+
+
+def build_app(shared: Shared, poses: PoseBroadcast, *, video_fps: float,
+              allow: tuple[str, ...] = ()) -> web.Application:
     app = web.Application()
+    trusted = LOCAL + tuple(allow)  # bumsu 11.18: the console PC (--allow) may set the front / view too
 
     async def index(_request):
         # The Quest Browser caches scripts hard; version each script by its mtime and
@@ -336,7 +342,7 @@ def build_app(shared: Shared, poses: PoseBroadcast, *, video_fps: float) -> web.
 
     async def front_post(request):
         # 10.11: the console's [정면 맞추기]; local only (the page and console are on this PC)
-        if request.remote not in ("127.0.0.1", "::1"):
+        if request.remote not in trusted:
             return web.json_response({"ok": False, "text": "local only"}, status=403)
         ok, text = shared.front.set()
         log.info("front %s: %s", "set" if ok else "refused", text)
@@ -347,7 +353,7 @@ def build_app(shared: Shared, poses: PoseBroadcast, *, video_fps: float) -> web.
 
     async def view_post(request):
         # switch the headset view without a restart; local only, like /front
-        if request.remote not in ("127.0.0.1", "::1"):
+        if request.remote not in trusted:
             return web.json_response({"ok": False, "text": "local only"}, status=403)
         try:
             view = str((await request.json()).get("view"))
@@ -377,7 +383,7 @@ async def _push(ws: web.WebSocketResponse, shared: Shared, video_fps: float) -> 
     while not ws.closed:
         with shared.lock:
             jpeg, seq = shared.jpeg, shared.jpeg_seq
-        if jpeg is not None and seq != sent_seq and shared.view == "camera":
+        if jpeg is not None and seq != sent_seq and shared.view != "passthrough":
             await ws.send_bytes(jpeg)  # passthrough: no video over the headset Wi-Fi at all
             sent_seq = seq
         now = time.monotonic()
@@ -412,19 +418,23 @@ async def serve(args: argparse.Namespace) -> None:
                                want_camera)).start()
     poses = PoseBroadcast()
     loop = asyncio.get_running_loop()
+    hosts = bind_hosts(args.bind)
     tcp = None
     if not args.no_pose_server:
         try:
-            tcp = await asyncio.start_server(poses.handle, "127.0.0.1", args.tcp_port)
+            tcp = await asyncio.start_server(poses.handle, hosts, args.tcp_port)
         except OSError as exc:
             raise SystemExit(f"TCP 127.0.0.1:{args.tcp_port} is taken ({exc}); remove the HandUMI forward: "
                              f"adb forward --remove tcp:{args.tcp_port}") from exc
-        await loop.create_datagram_endpoint(SyncResponder, local_addr=("127.0.0.1", args.sync_port))
-    frame_tcp = await asyncio.start_server(frames.handle, "127.0.0.1", args.frame_port)
-    await loop.create_datagram_endpoint(lambda: HeadStatus(shared), local_addr=("127.0.0.1", args.head_status_port))
-    runner = web.AppRunner(build_app(shared, poses, video_fps=args.fps), shutdown_timeout=1.0)
+        for host in hosts:
+            await loop.create_datagram_endpoint(SyncResponder, local_addr=(host, args.sync_port))
+    frame_tcp = await asyncio.start_server(frames.handle, hosts, args.frame_port)
+    for host in hosts:
+        await loop.create_datagram_endpoint(lambda: HeadStatus(shared), local_addr=(host, args.head_status_port))
+    runner = web.AppRunner(build_app(shared, poses, video_fps=args.fps, allow=tuple(args.allow)), shutdown_timeout=1.0)
     await runner.setup()
-    await web.TCPSite(runner, "127.0.0.1", args.port).start()
+    for host in hosts:
+        await web.TCPSite(runner, host, args.port).start()
     log.info("page http://localhost:%d (Quest: scripts/quest_usb.sh view); poses -> TCP 127.0.0.1:%s; "
              "head status <- UDP %d; frames -> TCP 127.0.0.1:%d", args.port,
              "off" if tcp is None else args.tcp_port, args.head_status_port, args.frame_port)
@@ -467,10 +477,22 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--camera-on", choices=("demand", "always"), default="demand",
                    help="demand: only while the neck runs or a recorder reads (default)")
     p.add_argument("--view", choices=VIEWS, default="passthrough",
-                   help="headset view while the camera runs: the room (default, 10.12) or the head camera")
+                   help="headset view while the camera runs: the room (default, 10.12), the head camera, "
+                        "or the room with the head camera as a small window (pip)")
     p.add_argument("--no-pose-server", action="store_true",
                    help="no TCP 65432 / sync (the mock sender serves poses; fake recording with video)")
+    p.add_argument("--bind", default="127.0.0.1",
+                   help="also serve on this address (bumsu 11.18: the console and the arms run on another PC)")
+    p.add_argument("--allow", action="append", default=[],
+                   help="address that may POST /front and /view besides this PC (the console PC)")
     return p.parse_args(argv)
+
+
+def bind_hosts(bind: str) -> list[str]:
+    """127.0.0.1 always (the headset page comes over adb reverse), plus the LAN address if given."""
+    if bind in ("0.0.0.0", "::"):  # every address already includes 127.0.0.1
+        return [bind]
+    return ["127.0.0.1"] + ([bind] if bind not in ("", "127.0.0.1", "localhost") else [])
 
 
 def main(argv: list[str] | None = None) -> None:

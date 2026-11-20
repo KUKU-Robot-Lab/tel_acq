@@ -272,6 +272,7 @@ class HeadSession:
             "hmd_tracked": bool(sample.hmd_tracked),
             "state": "locked" if self.locked else (step.state.value if step else self.retargeter.state.value),
             "locked": self.locked,
+            "mirror": self.retargeter.config.mirror_pan,  # the headset flips its picture to match
             "home_pan_deg": self.retargeter.config.pan.home_deg,
             "home_tilt_deg": self.retargeter.config.tilt.home_deg,
             "returning": self.returning,

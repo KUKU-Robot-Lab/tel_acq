@@ -17,6 +17,31 @@ cameras:
     width: 848
     height: 480
     fps: 30
+  # bumsu 11.16: D405 wrist cameras, colour only (video-index4 = YUYV colour; index2 UYVY shows wrong colours).
+  # Serials checked by the hand shape in each picture: right 255323073425, left 254723073430.
+  right_wrist:
+    type: opencv
+    index_or_path: /dev/v4l/by-id/usb-Intel_R__RealSense_TM__Depth_Camera_405_Intel_R__RealSense_TM__Depth_Camera_405_255323073425-video-index4
+    width: 640
+    height: 480
+    fps: 30
+  left_wrist:
+    type: opencv
+    index_or_path: /dev/v4l/by-id/usb-Intel_R__RealSense_TM__Depth_Camera_405_Intel_R__RealSense_TM__Depth_Camera_405_254723073430-video-index4
+    width: 640
+    height: 480
+    fps: 30
+
+# bumsu 11.18: the Quest 3, the head D435i and the wrist D405s are plugged into the vision PC (4090);
+# the console, arms, hands, neck, gloves and the recorder stay here (5090). In real mode the console
+# starts quest-view and macq record-video there over ssh, the arms and neck take poses from it, and
+# macq merge-video joins the two datasets later. Remove this section to run everything on one PC.
+vision:
+  host: 192.168.0.40           # 4090 wired LAN
+  ssh: user@192.168.0.40       # key login from this PC (BatchMode)
+  root: ~/bumsu/motion_acq_vision
+  console_host: 192.168.0.50   # this PC: may POST /front and /view to quest-view
+  video_control_port: 47130    # UDP: teleop-record -> record-video episode start/save/discard (11.19)
 
 recording:
   device: meta
@@ -93,6 +118,9 @@ head:
     # which the user accepts.
     home_pitch_deg: -72.8
     down_gain: 2.0  # 10.12 user: below level the camera tilts 2x the HMD (36 deg down -> 72, the table)
+    # 11.02 user: then 30 deg further down. The 11.02 recording held the HMD ~19 deg down (camera ~39,
+    # table off the frame bottom); now 19 down -> ~68, level -> 30 down, 24 down -> ~78.
+    pitch_offset_deg: -30.0
   motor:
     model_number: 1240        # XC330-M288-T
     operating_mode: 3         # position control

@@ -5,6 +5,7 @@
 #   scripts/nova2.sh status                    # adapter, gloves, SenseCom, glove topics
 #   scripts/nova2.sh driver                    # glove driver (nova2.launch.py) in the background, logged
 #   scripts/nova2.sh stop                      # stop that driver (its whole process group)
+#   scripts/nova2.sh down                      # stop the driver and SenseCom (macq console quit does this)
 #   scripts/nova2.sh connect [both|right|left] # fallback: BlueZ connect (bumsu's connect_senseglove.py)
 #   scripts/nova2.sh disconnect [both|right|left]
 #
@@ -31,7 +32,8 @@ LOG_DIR="$ROOT/logs/nova2"
 DRIVER_PID="$LOG_DIR/driver.pid"
 CONNECT_TIMEOUT_S="${NOVA2_CONNECT_TIMEOUT_S:-10}"
 UP_TIMEOUT_S="${NOVA2_UP_TIMEOUT_S:-60}"
-PLAYER_LOG="$HOME/.config/unity3d/SenseGlove/SenseCom 1.9.0/Player.log"
+# SenseCom writes Player.log under its own version folder (1.9.0, 1.9.2, ...); take the newest.
+PLAYER_LOG="$(ls -t "$HOME"/.config/unity3d/SenseGlove/SenseCom*/Player.log 2>/dev/null | head -1)"
 SCAN_TIMEOUT_S="${NOVA2_SCAN_TIMEOUT_S:-15}"
 
 die() { echo "error: $*" >&2; exit 1; }
@@ -127,6 +129,11 @@ desktop_display() {
 
 cmd_sensecom() {
   local pids; pids="$(sensecom_pids)"
+  # 11.03: a SenseCom told to quit (window closed) drops the gloves but hangs instead of exiting,
+  # and SIGTERM/SIGINT do not end it. Say so instead of waiting on it for the gloves.
+  if [[ -n "$pids" ]] && grep -q "First time quitting" "$PLAYER_LOG" 2>/dev/null; then
+    die "SenseCom (PID ${pids//$'\n'/ }) is stuck quitting and holds no glove: kill -KILL it, then $0 up"
+  fi
   if [[ -n "$pids" ]]; then echo "SenseCom already running (PID ${pids//$'\n'/ })"; return 0; fi
   [[ -x "$SENSECOM" ]] || die "SenseCom missing: $SENSECOM (scripts/ros_ws_setup.sh --full)"
   local display; display="$(desktop_display)"
@@ -172,7 +179,7 @@ cmd_stop() {
   # The driver's whole process group (launch + ros2_control_node + robot_state_publisher), by its PID file.
   [[ -f "$DRIVER_PID" ]] || { echo "no glove driver PID file ($DRIVER_PID)"; return 0; }
   local pid; pid="$(cat "$DRIVER_PID")"
-  if [[ ! "$pid" =~ ^[0-9]+$ ]] || ! tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null | grep -q "nova2.launch.py"; then
+  if [[ ! "$pid" =~ ^[0-9]+$ ]] || ! tr '\0' ' ' 2>/dev/null < "/proc/$pid/cmdline" | grep -q "nova2.launch.py"; then
     echo "PID $pid is not the glove driver (already gone?); removing the PID file"; rm -f "$DRIVER_PID"; return 0
   fi
   kill -INT -- "-$pid" 2>/dev/null || true
@@ -182,6 +189,22 @@ cmd_stop() {
   kill -0 -- "-$pid" 2>/dev/null && die "glove driver group $pid still alive"
   rm -f "$DRIVER_PID"
   echo "glove driver stopped (group $pid)"
+}
+
+cmd_down() {
+  # Both run detached (setsid) and outlived every console quit until 11.17. Driver first:
+  # it refuses to run without SenseCom. A SenseCom stuck quitting ignores SIGTERM (11.03): KILL after 5 s.
+  cmd_stop
+  local pids; pids="$(sensecom_pids)"
+  [[ -n "$pids" ]] || { echo "SenseCom not running"; return 0; }
+  # shellcheck disable=SC2086
+  kill -TERM $pids 2>/dev/null || true
+  for _ in $(seq 1 10); do [[ -z "$(sensecom_pids)" ]] && break; sleep 0.5; done
+  pids="$(sensecom_pids)"
+  # shellcheck disable=SC2086
+  [[ -z "$pids" ]] || { kill -KILL $pids 2>/dev/null || true; sleep 1; }
+  [[ -z "$(sensecom_pids)" ]] || die "SenseCom still alive (PID $(sensecom_pids | paste -sd' '))"
+  echo "SenseCom stopped"
 }
 
 need_controller() {
@@ -217,6 +240,7 @@ case "${1:-status}" in
   sensecom) cmd_sensecom ;;
   driver) cmd_driver ;;
   stop) cmd_stop ;;
+  down) cmd_down ;;
   up) cmd_up "$which" ;;
-  *) die "usage: $0 {up|driver|stop|status|sensecom|connect|disconnect} [both|right|left]" ;;
+  *) die "usage: $0 {up|driver|stop|down|status|sensecom|connect|disconnect} [both|right|left]" ;;
 esac

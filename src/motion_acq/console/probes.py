@@ -19,7 +19,7 @@ import threading
 import time
 from pathlib import Path
 
-from motion_acq.console.units import FAKE_DOMAIN, ROOT, SIDES, Station
+from motion_acq.console.units import FAKE_DOMAIN, ROOT, SIDES, Station, real_vision, remote_argv
 
 FAST_PERIOD_S = 2.5
 ROS_PERIOD_S = 6.0
@@ -111,9 +111,9 @@ def bt_connected(text: str) -> bool:
 # -- UDP records from head / hand processes ----------------------------------------------
 
 class LatestUdp:
-    """Keeps the newest JSON record sent to 127.0.0.1:port."""
+    """Keeps the newest JSON record sent to host:port (0.0.0.0 for the head on the vision PC)."""
 
-    def __init__(self, port: int) -> None:
+    def __init__(self, port: int, host: str = "127.0.0.1") -> None:
         self.port = port
         self.latest: dict | None = None
         self.at = 0.0
@@ -121,7 +121,7 @@ class LatestUdp:
         self._sock: socket.socket | None = None
         try:
             self._sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            self._sock.bind(("127.0.0.1", port))
+            self._sock.bind((host, port))
             self._sock.settimeout(0.5)
         except OSError as exc:
             self.error = f"UDP {port}: {exc}"
@@ -160,6 +160,21 @@ def adb_path() -> str:
 
 
 QUEST_VIEW_URL = "http://127.0.0.1:8787"  # macq quest-view --port default
+_VISION: tuple | None = None  # (station, mode getter) of the console's Probes
+
+
+def quest_view_url() -> str:
+    """bumsu 11.18: in real mode quest-view runs on the vision PC (its /front, /view answer the console PC)."""
+    vision = real_vision(_VISION[0], _VISION[1]()) if _VISION else None
+    return f"http://{vision['host']}:8787" if vision else QUEST_VIEW_URL
+
+
+def _local_open(request, timeout: float):
+    """urlopen for 127.0.0.1 that ignores http_proxy (11.03: a console started with a proxy in its
+    environment sent /front to the proxy and every [정면 맞추기] read as "quest-view 가 답하지 않는다")."""
+    import urllib.request
+
+    return urllib.request.build_opener(urllib.request.ProxyHandler({})).open(request, timeout=timeout)
 
 
 def front_request(method: str = "GET", timeout: float = 0.5) -> dict | None:
@@ -168,9 +183,26 @@ def front_request(method: str = "GET", timeout: float = 0.5) -> dict | None:
     import urllib.error
     import urllib.request
 
-    request = urllib.request.Request(f"{QUEST_VIEW_URL}/front", method=method, data=b"" if method == "POST" else None)
+    request = urllib.request.Request(f"{quest_view_url()}/front", method=method, data=b"" if method == "POST" else None)
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as reply:
+        with _local_open(request, timeout) as reply:
+            return json.loads(reply.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        return json.loads(exc.read().decode("utf-8") or "{}")
+    except (OSError, ValueError):
+        return None
+
+
+def view_request(view: str, timeout: float = 2.0) -> dict | None:
+    """Switch the headset view of a running quest-view (POST /view, no restart). None when it does not answer."""
+    import urllib.error
+    import urllib.request
+
+    request = urllib.request.Request(f"{quest_view_url()}/view", method="POST",
+                                     data=json.dumps({"view": view}).encode("utf-8"),
+                                     headers={"Content-Type": "application/json"})
+    try:
+        with _local_open(request, timeout) as reply:
             return json.loads(reply.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
         return json.loads(exc.read().decode("utf-8") or "{}")
@@ -211,6 +243,20 @@ def quest_state() -> dict:
     return out
 
 
+REMOTE_QUEST_PY = ("import json; from motion_acq.console.probes import quest_state, quest_port_owner; "
+                   "print(json.dumps([quest_state(), quest_port_owner()]))")
+
+
+def remote_quest(station: Station) -> tuple[dict, dict | None]:
+    """bumsu 11.18: quest_state() and quest_port_owner() run on the vision PC (the Quest's adb is there)."""
+    out = run(list(remote_argv(station, (".venv/bin/python", "-c", REMOTE_QUEST_PY), tty=False)), timeout=8)
+    try:
+        quest, port = json.loads(out.strip().splitlines()[-1])
+    except (IndexError, ValueError):
+        return {"adb": True, "ready": False, "text": f"영상 PC {station.vision['host']} 에 ssh 실패"}, None
+    return quest, port
+
+
 def can_state(station: Station) -> dict:
     return {side: {"port": port, **parse_ip_link(run(["ip", "-details", "link", "show", port], timeout=3))}
             for side, port in station.can_ports.items()}
@@ -222,9 +268,21 @@ def can_holders() -> list[str]:
     return _holders(run(["pgrep", "-af", "ros2_control_node|openarm.bimanual"], timeout=3))
 
 
-def head_port(station: Station) -> dict:
+REMOTE_HEAD_PORT_PY = ("import json; from motion_acq.console.probes import head_port; "
+                      "from motion_acq.console.units import Station; import os; "
+                      "print(json.dumps(head_port(Station.load(os.environ['MACQ_STATION']))))")
+
+
+def head_port(station: Station, mode: str = "fake") -> dict:
     if not station.has_head:
         return {}
+    if real_vision(station, mode):  # 11.20: the neck U2D2 is on the vision PC
+        out = run(list(remote_argv(station, (".venv/bin/python", "-c", REMOTE_HEAD_PORT_PY),
+                                   {"MACQ_STATION": station.name}, tty=False)), timeout=8)
+        try:
+            return {**json.loads(out.strip().splitlines()[-1]), "host": station.vision["host"]}
+        except (IndexError, ValueError):
+            return {"error": f"영상 PC {station.vision['host']} 에 ssh 실패"}
     from motion_acq.head.dynamixel import port_holders
 
     path = str(station.rig["head"].get("port", ""))
@@ -373,6 +431,8 @@ class Probes:
         self._sdk_heard: dict[str, tuple[str | None, str | None]] | None = None  # side -> (driver log, state)
         self._ros_kick = threading.Event()
         self._front_set = False
+        global _VISION
+        _VISION = (station, mode_getter)
         for name, target in (("fast", self._fast_loop), ("ros", self._ros_loop)):
             threading.Thread(target=target, daemon=True, name=f"console-probe-{name}").start()
 
@@ -384,13 +444,18 @@ class Probes:
 
     def _fast_loop(self) -> None:
         while not self._stop.is_set():
-            self._guard("quest", quest_state)
-            self._guard("quest_port", quest_port_owner)
+            if real_vision(self.station, self.mode_getter()):  # fake: the mock Quest here, no ssh per loop
+                self._guard("quest_pair", lambda: remote_quest(self.station))
+                pair = self.data.get("quest_pair")
+                self.data["quest"], self.data["quest_port"] = pair if isinstance(pair, tuple) else (pair, None)
+            else:
+                self._guard("quest", quest_state)
+                self._guard("quest_port", quest_port_owner)
             self._guard("front", front_request)
             self._speak_front(self.data.get("front"))
             self._guard("can", lambda: can_state(self.station))
             self._guard("can_holders", can_holders)
-            self._guard("head_port", lambda: head_port(self.station))
+            self._guard("head_port", lambda: head_port(self.station, self.mode_getter()))
             self._guard("gloves", lambda: glove_state(self.station))
             self._speak_sdk_calibration(self.data.get("gloves") or {})
             if self.station.hands:

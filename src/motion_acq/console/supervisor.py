@@ -46,6 +46,7 @@ class Child:
     pty_master: int | None = None
     stopping_since: float | None = None
     forced: bool = False
+    remote: bool = False  # ssh -tt to the vision PC: SIGINT here would only drop the link (SIGHUP there)
     partial: str = ""  # the line being written (input() prompts end without a newline)
     io_lock: threading.Lock = field(default_factory=threading.Lock)  # pty master write vs close
     tail: collections.deque = field(default_factory=lambda: collections.deque(maxlen=TAIL_LINES))
@@ -80,7 +81,8 @@ class Supervisor:
         self.foreign: list[dict] = []  # left behind by an earlier console, kept in the registry while alive
 
     # -- start ------------------------------------------------------------------
-    def start(self, key: str, argv: list[str], *, cwd: Path, env: dict[str, str], pty: bool) -> Child:
+    def start(self, key: str, argv: list[str], *, cwd: Path, env: dict[str, str], pty: bool,
+              remote: bool = False) -> Child:
         with self.lock:
             old = self.children.get(key)
             if old is not None and old.alive():
@@ -110,7 +112,7 @@ class Supervisor:
                     os.close(master)
                 raise
             child = Child(key=key, argv=list(argv), log_path=log_path, proc=proc, started_at=time.time(),
-                          pty_master=master)
+                          pty_master=master, remote=remote and master is not None)
             child.reader = threading.Thread(target=self._pump, args=(child, log_file), daemon=True,
                                             name=f"console-{key}")
             child.reader.start()
@@ -192,6 +194,14 @@ class Supervisor:
             if child is None or not child.alive() or child.stopping_since is not None:
                 return False
             child.stopping_since = time.time()
+        if child.remote:  # Ctrl+C through ssh -tt: the remote program gets SIGINT and saves before it exits
+            with child.io_lock:
+                if child.pty_master is not None:
+                    try:
+                        os.write(child.pty_master, b"\x03")
+                        return True
+                    except OSError:
+                        pass
         try:
             os.killpg(child.pid, signal.SIGINT)
         except ProcessLookupError:

@@ -36,6 +36,22 @@ COMMANDS = {
         "motion_acq.scripts.teleop_record",
         "Record real-robot teleoperation demonstrations",
     ),
+    ("범수lebot검진도구",): Command(
+        "motion_acq.scripts.check_data",
+        "범수lebot검진도구: check recorded datasets before training (videos, time axis, sensors)",
+    ),
+    ("check-data",): Command(
+        "motion_acq.scripts.check_data",
+        "Short name for 범수lebot검진도구",
+    ),
+    ("record-video",): Command(
+        "motion_acq.scripts.record_video",
+        "Cameras on the vision PC as a LeRobot dataset (bumsu 11.18, merged later)",
+    ),
+    ("merge-video",): Command(
+        "motion_acq.scripts.merge_video",
+        "Put the vision PC's camera frames next to the recorder's rows (bumsu 11.18)",
+    ),
     ("station",): Command(
         "motion_acq.scripts.station",
         "Bring up a station: head + hands + recorder (--fake | --real)",

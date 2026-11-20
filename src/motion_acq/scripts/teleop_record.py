@@ -54,6 +54,7 @@ import logging
 import os
 import queue
 import signal
+import socket
 import sys
 import threading
 import time
@@ -238,6 +239,23 @@ class _DatasetRequest:
         self.error: BaseException | None = None
 
 
+class VideoControl:
+    """bumsu 11.19: tells macq record-video on the vision PC where episodes start and end (UDP datagrams)."""
+
+    def __init__(self, target: str) -> None:
+        host, _, port = target.rpartition(":")
+        if not host or not port.isdigit():
+            raise ValueError(f"--video-control must be HOST:PORT, not {target!r}")
+        self.addr = (host, int(port))
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+
+    def send(self, command: str) -> None:
+        try:
+            self.sock.sendto(command.encode(), self.addr)
+        except OSError as exc:  # the robot loop must not stop over the video PC
+            record_log.warning("video control %r to %s failed: %s", command, self.addr, exc)
+
+
 class AsyncLeRobotWriter:
     """Serialize LeRobot operations away from the real-time control loop."""
 
@@ -252,6 +270,8 @@ class AsyncLeRobotWriter:
             raise ValueError("max_pending_frames must be > 0")
         self.dataset = dataset
         self.use_videos = bool(use_videos)
+        # every episode ends in save_episode or clear_episode: the vision PC follows those
+        self.video_control: VideoControl | None = None
         self._queue: queue.Queue[_DatasetRequest] = queue.Queue(
             maxsize=max_pending_frames
         )
@@ -316,11 +336,19 @@ class AsyncLeRobotWriter:
         """Wait until every previously queued frame has been materialized."""
         self._request("flush")
 
+    def video_event(self, command: str) -> None:
+        if self.video_control is not None:
+            self.video_control.send(command)
+
     def save_episode(self, expected_frames: int) -> None:
         self._request("save", int(expected_frames))
+        self.video_event("save")  # only after it saved: a failed save is followed by clear_episode
 
     def clear_episode(self) -> None:
-        self._request("clear")
+        try:
+            self._request("clear")
+        finally:
+            self.video_event("discard")
 
     def finalize(self) -> None:
         try:
@@ -1062,6 +1090,12 @@ def _parse_record_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     p.add_argument("--no-sidecars", action="store_true", help="Ignore recording.sidecars.")
     p.add_argument(
+        "--video-control",
+        default=None,
+        metavar="HOST:PORT",
+        help="bumsu 11.19: send episode start/save/discard to macq record-video on the vision PC (UDP).",
+    )
+    p.add_argument(
         "--num-episodes",
         type=int,
         default=0,
@@ -1489,6 +1523,8 @@ def record_episode(
                 episode_start_ns = record_time_ns
                 if audio_recorder is not None:
                     audio_recorder.begin_episode(episode_start_ns)
+                if dataset_writer is not None:
+                    dataset_writer.video_event(f"start {episode_number}")
                 # Space may follow a partial squeeze made while waiting.  Do
                 # not let it turn into an episode action after this boundary.
                 clap_detector.reset()
@@ -1532,6 +1568,8 @@ def record_episode(
             episode_start_ns = record_time_ns
             if audio_recorder is not None:
                 audio_recorder.begin_episode(episode_start_ns)
+            if dataset_writer is not None:
+                dataset_writer.video_event(f"start {episode_number}")
             # A completed start gesture and any partial gesture on the other
             # side belong to READY, never to the new episode.  Both hands must
             # reopen before a save/reset gesture can begin.
@@ -1904,7 +1942,7 @@ def _start_sidecars(ports: dict[str, int]) -> list[SidecarReceiver]:
         receiver = SidecarReceiver(SIDECAR_SPECS[name](), port)
         receiver.start()
         receivers.append(receiver)
-        record_log.info("Sidecar %s: listening on 127.0.0.1:%d (required while recording).", name, port)
+        record_log.info("Sidecar %s: listening on UDP %d (required while recording).", name, port)
     return receivers
 
 
@@ -2224,6 +2262,9 @@ def _run_record() -> None:
             max_pending_frames=max(2, args.fps * 2),
             use_videos=use_videos,
         )
+        if args.video_control:
+            dataset_writer.video_control = VideoControl(args.video_control)
+            record_log.info("Video episodes follow this recorder: %s", args.video_control)
         if args.record_audio:
             audio_recorder = PicoAudioRecorder(
                 lambda: getattr(tracker, "xrt", None),

@@ -121,6 +121,8 @@ class HandNode(Node):
             sdk = f"/motion_acq/nova2_sdk/{self.side}"
             self.create_subscription(JointState, sdk, self._on_sdk, qos_profile_sensor_data)
             self.create_subscription(String, f"{sdk}/calibration", self._on_sdk_calibration, 10)
+            # bumsu 11.17: the raw glove angles too, for the dataset only (they were saved as zeros)
+            self.create_subscription(SenseGloveState, topic, self._on_glove_record, glove_qos())
             topic = sdk  # for the log line below
         else:
             self.create_subscription(SenseGloveState, topic, self._on_glove, glove_qos())
@@ -175,6 +177,15 @@ class HandNode(Node):
             self.get_logger().warning(f"bad glove sample: {exc}", throttle_duration_sec=2.0)
             return
         self.controller.on_glove(angles, time.monotonic())
+
+    def _on_glove_record(self, msg: SenseGloveState) -> None:
+        """method direct: raw angles for the recording only; a bad sample is skipped, never a glove fault."""
+        try:
+            angles = angles_from_state(list(msg.joint_names), list(msg.position), self.side)
+        except GloveDataError as exc:
+            self.get_logger().warning(f"bad glove sample (recording only): {exc}", throttle_duration_sec=5.0)
+            return
+        self.controller.on_glove_record(angles, time.monotonic())
 
     def _on_sdk(self, msg: JointState) -> None:
         """The nova2_sdk node's values (method direct)."""
