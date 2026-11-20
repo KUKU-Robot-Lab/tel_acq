@@ -368,7 +368,7 @@ def main() -> int:
     latest = {"q": None, "img": None, "h": None}   # q, h: (receipt time, array); img: (receipt time, jpeg, stamp ns)
     pd = {s: None for s in SIDES}
     ep_id = episode_id()
-    proc = conn = node = ex = pub = ep_pubs = hello = prev = head_pub = None
+    proc = conn = node = ex = spin_th = pub = ep_pubs = hello = prev = head_pub = None
     n_dim = 14
     rec = {k: [] for k in ("t", "q_meas", "action_raw", "target", "img_age", "state_age", "latency")}
     n_pub, error = 0, None
@@ -421,7 +421,7 @@ def main() -> int:
                  executed=args.execute, hello=json.dumps(hello), error=str(error or ""))
         print(f"[bridge] {len(rec['t'])} steps, {n_pub} published -> {log_dir / 'act_tilt_run.npz'}")
         # summary.json: the one file the s2r console card reads (11.19 s2r:deploy)
-        lat = np.array(rec["latency"], dtype=float) * 1000
+        lat = np.array(rec["latency"], dtype=float)   # already ms
         lat = lat[~np.isnan(lat)]              # ramp steps make no policy call
         both = rec["target"] and len(rec["target"]) == len(rec["q_meas"])
         d = np.abs(np.array(rec["target"]) - np.array(rec["q_meas"])) if both else None
@@ -482,7 +482,8 @@ def main() -> int:
                 head_pub = node.create_publisher(String, HEAD_CMD_TOPIC, 10)
         ex = SingleThreadedExecutor()
         ex.add_node(node)
-        threading.Thread(target=ex.spin, daemon=True).start()
+        spin_th = threading.Thread(target=ex.spin, daemon=True)
+        spin_th.start()
 
         t0 = time.monotonic()
         while time.monotonic() - t0 < 5.0 and not stop.is_set():
@@ -608,6 +609,8 @@ def main() -> int:
             _safe("server", lambda: stop_server(proc))
         if ex is not None:
             _safe("executor", ex.shutdown)
+        if spin_th is not None:   # 11.20 s2r:deploy: rclpy.shutdown under a live spin thread aborted (rc 134)
+            spin_th.join(timeout=2.0)
         if node is not None:
             _safe("node", node.destroy_node)
         _safe("rclpy", lambda: rclpy.ok() and rclpy.shutdown())
