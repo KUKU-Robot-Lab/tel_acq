@@ -43,6 +43,8 @@ CAM_TOPIC = "/camera/camera/color/image_raw/compressed"
 H, W = 480, 848
 DT = 1.0 / 30
 MAX_AGE_S = 0.2
+STALE_HOLD_S = 0.1                      # how long an age over MAX_AGE_S may last
+HARD_AGE_S = 0.3                        # any single age over this aborts
 MAX_STAMP_AGE_S = 0.5     # camera header.stamp vs node clock
 MAX_VEL_CLIP_FRAMES = 15  # consecutive frames held back by --max-vel
 HANDOVER_FRAMES = 10      # after the start ramp the arm speed cap grows --ramp-vel -> --max-vel over these frames (sim 11.20: else 0.25 -> 1.0 rad/s in one frame)
@@ -192,6 +194,25 @@ def _target_of(text: str):  # replay_to_pd.py:431
 
 
 def _self_check() -> None:
+    t = [10.0]
+    fr = Freshness(lambda: t[0])
+    fr(9.79, 9.9)                                        # one 0.21 s blip passes
+    t[0] = 10.05
+    fr(10.0, 10.0)                                       # fresh again -> resets
+    for now in (10.1, 10.14, 10.18):
+        t[0] = now
+        fr(now - 0.25, now)                              # stale for 0.08 s: still allowed
+    try:
+        t[0] = 10.25
+        fr(10.0, 10.25)
+        raise AssertionError("stale > 0.1 s should abort")
+    except RuntimeError:
+        pass
+    try:
+        Freshness(lambda: 10.0)(9.65, 10.0)
+        raise AssertionError("age > 0.3 s should abort")
+    except RuntimeError:
+        pass
     r = ramp_targets(np.zeros(14), np.full(14, 0.2), 0.25, 1 / 30, 0.25)
     assert len(r) == 24 and np.allclose(r[-1], 0.2) and np.abs(np.diff([np.zeros(14)] + r, axis=0)).max() <= 0.25 / 30 + 1e-9
     for bad in ((0.3, 0.25), (0.2, 0.1)):                                   # too far / too slow to fit in 1 s
@@ -298,11 +319,26 @@ def call(conn, image: bytes, state: np.ndarray, reset: bool, timeout: float) -> 
     return a
 
 
-def fresh(tq: float, ti: float) -> tuple[float, float]:
-    now = time.monotonic()
-    if now - tq > MAX_AGE_S or now - ti > MAX_AGE_S:
-        raise RuntimeError(f"stale input: state {now - tq:.3f} s, image {now - ti:.3f} s (max {MAX_AGE_S})")
-    return now - tq, now - ti
+class Freshness:
+    """Input age guard. 11.20 s2r:deploy first run: one 0.21 s blip (p95 0.095 s) ended a 35 s run, so an age over
+    MAX_AGE_S must last STALE_HOLD_S before it aborts; any age over HARD_AGE_S aborts at once."""
+
+    def __init__(self, clock=time.monotonic):
+        self.clock, self.since = clock, None
+
+    def __call__(self, tq: float, ti: float) -> tuple[float, float]:
+        now = self.clock()
+        sa, ia = now - tq, now - ti
+        msg = f"stale input: state {sa:.3f} s, image {ia:.3f} s"
+        if max(sa, ia) > HARD_AGE_S:
+            raise RuntimeError(f"{msg} (max {HARD_AGE_S})")
+        if max(sa, ia) <= MAX_AGE_S:
+            self.since = None
+        elif self.since is None:
+            self.since = now
+        elif now - self.since > STALE_HOLD_S:
+            raise RuntimeError(f"{msg} (> {MAX_AGE_S} for {now - self.since:.3f} s)")
+        return sa, ia
 
 
 def _safe(what: str, fn) -> None:
@@ -370,6 +406,7 @@ def main() -> int:
     ep_id = episode_id()
     proc = conn = node = ex = spin_th = pub = ep_pubs = hello = prev = head_pub = None
     n_dim = 14
+    fresh = Freshness()
     rec = {k: [] for k in ("t", "q_meas", "action_raw", "target", "img_age", "state_age", "latency")}
     n_pub, error = 0, None
 
