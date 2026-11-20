@@ -1942,7 +1942,7 @@ def _start_sidecars(ports: dict[str, int]) -> list[SidecarReceiver]:
         receiver = SidecarReceiver(SIDECAR_SPECS[name](), port)
         receiver.start()
         receivers.append(receiver)
-        record_log.info("Sidecar %s: listening on 127.0.0.1:%d (required while recording).", name, port)
+        record_log.info("Sidecar %s: listening on UDP %d (required while recording).", name, port)
     return receivers
 
 

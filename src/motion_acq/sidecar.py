@@ -3,7 +3,9 @@
 The head (macq head) and hand (motion_acq_hand hand_node) processes send one
 JSON datagram per control cycle to 127.0.0.1:<port>. Every record carries
 ``t_mono_s`` from time.monotonic(), the same CLOCK_MONOTONIC the recorder's
-target_time_ns uses, so frames align by time across processes.
+target_time_ns uses, so frames align by time across processes. A sender on
+another PC (the head on the vision PC, 11.20) is shifted onto this PC's clock
+by the receiver (smallest arrival - stamp).
 
 For each dataset frame the recorder asks every stream for the record nearest
 the frame target time; a stream with no record within ``max_skew_s`` is
@@ -31,6 +33,7 @@ import logging
 import math
 import socket
 import threading
+import time
 from collections import deque
 from dataclasses import dataclass
 from typing import Any, Callable
@@ -157,11 +160,14 @@ SPECS: dict[str, Callable[[], StreamSpec]] = {
 }
 
 
+OFFSET_WINDOW = 500  # ~10 s of head records: the min follows slow drift between the two PC clocks
+
+
 class SidecarReceiver:
     """UDP JSON receiver keeping a short time-indexed history of one stream."""
 
     def __init__(self, spec: StreamSpec, port: int, *, history: int = 512,
-                 host: str = "127.0.0.1") -> None:
+                 host: str = "0.0.0.0") -> None:  # 11.20: the head sends from the vision PC
         self.spec = spec
         self.port = int(port)
         self._sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -169,6 +175,8 @@ class SidecarReceiver:
         self._sock.settimeout(0.2)
         self._times: deque[int] = deque(maxlen=history)
         self._records: deque[dict] = deque(maxlen=history)
+        self._offsets: deque[int] = deque(maxlen=OFFSET_WINDOW)
+        self.clock_offset_ns = 0
         self._lock = threading.Lock()
         self._stop = threading.Event()
         self.received = 0
@@ -184,12 +192,18 @@ class SidecarReceiver:
             self._thread.join(timeout=1.0)
         self._sock.close()
 
-    def push(self, record: dict) -> None:
+    def push(self, record: dict, received_ns: int | None = None) -> None:
         t = record.get("t_mono_s")
         if not isinstance(t, (int, float)) or not math.isfinite(t):
             self.rejected += 1
             return
         t_ns = int(t * 1e9)
+        if received_ns is not None:
+            # A sender on another PC stamps its own monotonic clock: shift by the smallest
+            # (arrival - stamp) seen lately, i.e. clock offset + the fastest LAN delay. Same PC: ~0.
+            self._offsets.append(received_ns - t_ns)
+            self.clock_offset_ns = min(self._offsets)
+            t_ns += self.clock_offset_ns
         with self._lock:
             if self._times and t_ns < self._times[-1]:
                 self.rejected += 1  # out of order: keep the history sorted
@@ -202,6 +216,7 @@ class SidecarReceiver:
         while not self._stop.is_set():
             try:
                 data = self._sock.recv(65535)
+                received_ns = time.monotonic_ns()
             except (TimeoutError, socket.timeout):
                 continue
             except OSError:
@@ -212,7 +227,7 @@ class SidecarReceiver:
                 self.rejected += 1
                 continue
             if isinstance(record, dict):
-                self.push(record)
+                self.push(record, received_ns)
 
     def sample(self, target_time_ns: int, max_skew_ns: int) -> dict | None:
         with self._lock:

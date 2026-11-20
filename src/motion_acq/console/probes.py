@@ -111,9 +111,9 @@ def bt_connected(text: str) -> bool:
 # -- UDP records from head / hand processes ----------------------------------------------
 
 class LatestUdp:
-    """Keeps the newest JSON record sent to 127.0.0.1:port."""
+    """Keeps the newest JSON record sent to host:port (0.0.0.0 for the head on the vision PC)."""
 
-    def __init__(self, port: int) -> None:
+    def __init__(self, port: int, host: str = "127.0.0.1") -> None:
         self.port = port
         self.latest: dict | None = None
         self.at = 0.0
@@ -121,7 +121,7 @@ class LatestUdp:
         self._sock: socket.socket | None = None
         try:
             self._sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            self._sock.bind(("127.0.0.1", port))
+            self._sock.bind((host, port))
             self._sock.settimeout(0.5)
         except OSError as exc:
             self.error = f"UDP {port}: {exc}"
@@ -268,9 +268,21 @@ def can_holders() -> list[str]:
     return _holders(run(["pgrep", "-af", "ros2_control_node|openarm.bimanual"], timeout=3))
 
 
-def head_port(station: Station) -> dict:
+REMOTE_HEAD_PORT_PY = ("import json; from motion_acq.console.probes import head_port; "
+                      "from motion_acq.console.units import Station; import os; "
+                      "print(json.dumps(head_port(Station.load(os.environ['MACQ_STATION']))))")
+
+
+def head_port(station: Station, mode: str = "fake") -> dict:
     if not station.has_head:
         return {}
+    if real_vision(station, mode):  # 11.20: the neck U2D2 is on the vision PC
+        out = run(list(remote_argv(station, (".venv/bin/python", "-c", REMOTE_HEAD_PORT_PY),
+                                   {"MACQ_STATION": station.name}, tty=False)), timeout=8)
+        try:
+            return {**json.loads(out.strip().splitlines()[-1]), "host": station.vision["host"]}
+        except (IndexError, ValueError):
+            return {"error": f"영상 PC {station.vision['host']} 에 ssh 실패"}
     from motion_acq.head.dynamixel import port_holders
 
     path = str(station.rig["head"].get("port", ""))
@@ -443,7 +455,7 @@ class Probes:
             self._speak_front(self.data.get("front"))
             self._guard("can", lambda: can_state(self.station))
             self._guard("can_holders", can_holders)
-            self._guard("head_port", lambda: head_port(self.station))
+            self._guard("head_port", lambda: head_port(self.station, self.mode_getter()))
             self._guard("gloves", lambda: glove_state(self.station))
             self._speak_sdk_calibration(self.data.get("gloves") or {})
             if self.station.hands:

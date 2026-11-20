@@ -1055,10 +1055,14 @@ def test_vision_pc_is_used_in_real_mode_only():
 
 
 def test_vision_pc_poses_for_head_arms_and_recorder(tmp_path):
-    head = units.head(SPLIT, "real")
-    targets = [head.argv[i + 1] for i, a in enumerate(head.argv) if a == "--udp-target"]
-    assert targets == ["192.168.0.40:47121", "127.0.0.1:47131", "127.0.0.1:47101"]
-    assert head.argv[head.argv.index("--quest-ip") + 1] == "192.168.0.40"
+    head = units.head(SPLIT, "real")  # 11.20 user: the neck U2D2 stays on the vision PC (s2r layout)
+    assert head.remote and head.pty and head.moves_robot
+    command = _remote_command(head.argv)
+    assert ".venv/bin/macq head --backend real" in command
+    assert ("--udp-target 192.168.0.40:47121 --udp-target 192.168.0.50:47131 --udp-target 192.168.0.50:47101 "
+            "--quest-ip 192.168.0.40") in command
+    fake_head = units.head(SPLIT, "fake")
+    assert not fake_head.remote and fake_head.argv[0] == units.MACQ
     record = units.record(SPLIT, "real", "both", 0.5, streams={}, task="t", episodes=1, output_dir=tmp_path)
     assert record.argv[record.argv.index("--quest-ip") + 1] == "192.168.0.40" and "--skip-cameras" in record.argv
     assert "--quest-ip" not in units.head(SPLIT, "fake").argv
@@ -1126,3 +1130,9 @@ def test_remote_quest_probe_parses_the_vision_pc_reply(monkeypatch):
     monkeypatch.setattr(probes, "run", lambda argv, timeout=5.0, env=None: "")
     quest, port = probes.remote_quest(SPLIT)
     assert quest["ready"] is False and "ssh" in quest["text"] and port is None
+
+
+def test_remote_head_mirror_is_seen_in_the_ssh_command():
+    """11.20: the split head's --mirror sits inside the ssh command string."""
+    argv = units.head(SPLIT, "real", mirror=True).argv
+    assert "--mirror" not in argv and any("--mirror" in a.split() for a in argv)

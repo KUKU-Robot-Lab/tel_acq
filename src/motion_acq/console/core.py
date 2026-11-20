@@ -92,7 +92,8 @@ class Console:
         self.pending: dict[str, tuple[str, Launch, float]] = {}  # key -> (token, launch, time)
         self.lock = threading.RLock()
         self.probes = Probes(station, lambda: self.mode) if probes else None
-        self.head_udp = LatestUdp(units.CONSOLE_HEAD_PORT) if listen and station.has_head else None
+        self.head_udp = (LatestUdp(units.CONSOLE_HEAD_PORT, "0.0.0.0" if station.vision else "127.0.0.1")
+                         if listen and station.has_head else None)
         self.hand_udp = ({side: LatestUdp(units.CONSOLE_HAND_PORTS[side]) for side in station.hands}
                          if listen else {})
         self.direction = DirectionCheck(ROOT / units.STATIONS_DIR / f"{station.name}.yaml")
@@ -1110,7 +1111,8 @@ class Console:
     def _head_mirror_running(self) -> bool | None:
         """The mode the running head was started with (None: not running)."""
         child = self.sup.get("head")
-        return None if child is None or not child.alive() else "--mirror" in child.argv
+        # the remote head (11.20) carries its args inside one ssh command string
+        return None if child is None or not child.alive() else any("--mirror" in a.split() for a in child.argv)
 
     def begin_shutdown(self) -> None:
         """No new starts from now on; every unit gets one SIGINT (safe pose)."""

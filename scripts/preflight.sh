@@ -27,7 +27,7 @@ p=$(pgrep -af "[r]os2_control_node|[o]penarm.bimanual")
   || bad "s2r 팔 bringup 이 CAN 을 잡고 있다: $(echo "$p" | head -1 | cut -c1-80)" \
          "팔이 rest 인지 본 뒤 s2r 콘솔(127.0.0.1:8091)에서 pd → 손 상태 노드 → 팔 bringup 순으로 끈다" \
          "남의 세션일 수 있으니 쓰는 사람에게 먼저 묻는다"
-p=$(pgrep -af "[h]ead_joint_publisher")
+p=$(vrun 'pgrep -af "[h]ead_joint_publisher"' 2>/dev/null)  # 11.20: the neck is on the vision PC with s2r too
 [ -z "$p" ] && ok "s2r 목 노드 없음" || bad "s2r 목 노드가 U2D2 를 열고 있다" "s2r 콘솔에서 목 노드를 끈다"
 pgrep -f "[r]h56f1_ecat_node|[r]h56f1_driver" >/dev/null \
   && note "s2r 손 드라이버가 떠 있다 (괜찮다: 콘솔이 그대로 쓴다. s2r pd 만 꺼져 있으면 된다)" \
@@ -53,12 +53,12 @@ for c in can0 can1; do
                            "팔 프로그램이 CAN 을 쓰는 중에는 내리지 않는다"
 done
 
-step "0-4. 목 U2D2"
-U2D2=$(ls /dev/serial/by-id/*FT763P8T* 2>/dev/null | head -1)
+step "0-4. 목 U2D2${VSSH:+ (영상 PC)}"
+U2D2=$(vrun 'ls /dev/serial/by-id/*FT763P8T* 2>/dev/null | head -1' 2>/dev/null)
 if [ -z "$U2D2" ]; then
-  bad "U2D2(FT763P8T) 없음" "USB 케이블을 다시 꽂거나 다른 포트로" "journalctl -k | grep -E 'FT763|Cannot enable'"
+  bad "U2D2(FT763P8T) 없음${VSSH:+ (영상 PC)}" "USB 케이블을 다시 꽂거나 다른 포트로" "journalctl -k | grep -E 'FT763|Cannot enable'"
 else
-  u=$(fuser "$U2D2" 2>/dev/null | xargs)
+  u=$(vrun "fuser $U2D2 2>/dev/null" 2>/dev/null | xargs)
   [ -z "$u" ] && ok "U2D2 잡힘, 쓰는 프로세스 없음" || bad "U2D2 를 PID $u 가 쓰는 중" "ps -fp $u 로 확인 후 그 프로그램을 끈다"
 fi
 note "목 모터 전원이 켜져 있다"

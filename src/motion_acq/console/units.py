@@ -260,17 +260,24 @@ def head(station: Station, mode: str, mirror: bool = False) -> Launch:
     real = _real(mode)
     vision = real_vision(station, mode)
     quest_view_host = vision["host"] if vision else "127.0.0.1"  # quest-view's head status line
-    targets = [(quest_view_host, QUEST_VIEW_HEAD_PORT), ("127.0.0.1", CONSOLE_HEAD_PORT)]
+    # 11.20 user: the neck U2D2 stays on the vision PC (s2r layout), so the head runs there and
+    # sends its records back to this console and its recorder.
+    console_host = str(vision.get("console_host") or "") if vision else "127.0.0.1"
+    if not console_host:
+        raise UnitError(f"{station.name}: vision.console_host missing (the head sends its state there)")
+    targets = [(quest_view_host, QUEST_VIEW_HEAD_PORT), (console_host, CONSOLE_HEAD_PORT)]
     if "head" in station.sidecars:
-        targets.append(("127.0.0.1", station.sidecars["head"]))
-    argv = [MACQ, "head", "--backend", "real" if real else "fake", "--unlock", "key"]
+        targets.append((console_host, station.sidecars["head"]))
+    argv = [REMOTE_MACQ if vision else MACQ, "head", "--backend", "real" if real else "fake", "--unlock", "key"]
     for host, port in targets:
         argv += ["--udp-target", f"{host}:{port}"]
     if vision:
         argv += ["--quest-ip", str(vision["host"])]
     if mirror:  # 11.03 user: operator faces the robot; pan mirrors (the arms stay as they are)
         argv.append("--mirror")
-    return Launch("head", "머리", tuple(argv), _base_env(station), pty=True, moves_robot=real,
+    where = f" ({vision['host']})" if vision else ""
+    run_argv = remote_argv(station, tuple(argv), _base_env(station)) if vision else tuple(argv)
+    return Launch("head", "머리" + where, run_argv, _base_env(station), pty=True, moves_robot=real, remote=bool(vision),
                   summary="머리가 home 으로 간 뒤 잠긴 채 기다린다. Space 로 HMD 따라가기/잠금(잠그면 home 복귀)."
                           + (" 거울 모드: 좌우 반대로 돈다." if mirror else ""),
                   stop_grace_s=20.0)
