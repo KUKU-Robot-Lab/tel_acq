@@ -503,11 +503,20 @@ def main() -> int:
                        "max_head_vel_deg_s": args.max_head_vel} if n_dim == 16 else {})}
         (log_dir / "summary.json").write_text(json.dumps(summary, indent=1), encoding="utf-8")
         if frames:   # after the run, so the 30 Hz loop pays nothing; same decode + resize as the policy input
-            vw = cv2.VideoWriter(str(log_dir / "policy_input.mp4"), cv2.VideoWriter_fourcc(*"avc1"), 1 / DT, (W, H))
-            for _, jpg in frames:
-                vw.write(cv2.resize(cv2.imdecode(np.frombuffer(jpg, np.uint8), cv2.IMREAD_COLOR), (W, H),
-                                    interpolation=cv2.INTER_AREA))
-            vw.release()
+            # mp4v: avc1 goes to h264_v4l2m2m under the mission shell on 5090 and fails (11.20 runs 141522/141648)
+            vw = cv2.VideoWriter(str(log_dir / "policy_input.mp4"), cv2.VideoWriter_fourcc(*"mp4v"), 1 / DT, (W, H))
+            if vw.isOpened():
+                for _, jpg in frames:
+                    vw.write(cv2.resize(cv2.imdecode(np.frombuffer(jpg, np.uint8), cv2.IMREAD_COLOR), (W, H),
+                                        interpolation=cv2.INTER_AREA))
+                vw.release()
+                print(f"[bridge] {len(frames)} policy frames -> {log_dir / 'policy_input.mp4'}")
+            else:            # keep the camera JPEGs as they came (no re-encode) so nothing is lost
+                d = log_dir / "policy_input_jpg"
+                d.mkdir(exist_ok=True)
+                for k, jpg in frames:
+                    (d / f"{k:05d}.jpg").write_bytes(jpg)
+                print(f"[bridge] VideoWriter mp4v failed; {len(frames)} policy frames -> {d}/<step>.jpg")
 
     try:
         proc = launch_server(args, key)
