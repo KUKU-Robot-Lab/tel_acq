@@ -106,11 +106,18 @@ def check_hello(h: dict) -> int:
     return n
 
 
-def check_start_gap(raw0: np.ndarray, meas: np.ndarray, tol: float, what: str = "rad (--max-start-gap)") -> float:
+def check_start_gap(raw0: np.ndarray, meas: np.ndarray, tol: float, what: str = "rad (--max-start-gap)",
+                    names: list = NAMES) -> float:
     gap = float(np.abs(raw0 - meas).max())
     if gap > tol:
-        raise RuntimeError(f"first policy target is {gap:.3f} {what} {tol} from the reference pose")
+        raise RuntimeError(f"first policy target is {gap:.3f} {what} {tol} from the reference pose ({worst(raw0, meas, names)})")
     return gap
+
+
+def worst(a: np.ndarray, b: np.ndarray, names: list, k: int = 3, scale: float = 1.0) -> str:
+    """The k largest |a - b| with joint names, e.g. "r_aj_5 0.528, r_aj_6 0.311" (11.20 s2r:deploy: which joint)."""
+    d = np.abs(a - b) * scale
+    return ", ".join(f"{names[i]} {d[i]:.3f}" for i in np.argsort(-d)[:k])
 
 
 def ramp_targets(q0: np.ndarray, a0: np.ndarray, vel: float, dt: float, max_gap: float, max_s: float = 1.0) -> list:
@@ -118,7 +125,8 @@ def ramp_targets(q0: np.ndarray, a0: np.ndarray, vel: float, dt: float, max_gap:
     11.20 s2r:deploy/user: slow start ramp instead of a 0.2 rad first step (ensembled first target)."""
     gap = float(np.abs(a0 - q0).max())
     if gap > max_gap:
-        raise RuntimeError(f"first action is {gap:.3f} rad from the measured pose > --max-ramp-gap {max_gap}")
+        raise RuntimeError(f"first action is {gap:.3f} rad from the measured pose > --max-ramp-gap {max_gap} "
+                           f"({worst(a0, q0, NAMES)})")
     n = max(1, int(np.ceil(gap / (vel * dt) - 1e-9)))
     if n * dt > max_s + 1e-9:
         raise RuntimeError(f"start ramp would take {n * dt:.2f} s > {max_s} s (gap {gap:.3f} rad at {vel} rad/s)")
@@ -194,6 +202,14 @@ def _target_of(text: str):  # replay_to_pd.py:431
 
 
 def _self_check() -> None:
+    gap = np.zeros(14)
+    gap[11] = 0.528
+    assert worst(gap, np.zeros(14), NAMES, 1) == "r_aj_5 0.528"
+    try:
+        ramp_targets(np.zeros(14), gap, 0.25, 1 / 30, 0.25)
+        raise AssertionError("ramp should refuse 0.528")
+    except RuntimeError as e:
+        assert "r_aj_5 0.528" in str(e), e
     t = [10.0]
     fr = Freshness(lambda: t[0])
     fr(9.79, 9.9)                                        # one 0.21 s blip passes
@@ -407,6 +423,7 @@ def main() -> int:
     proc = conn = node = ex = spin_th = pub = ep_pubs = hello = prev = head_pub = None
     n_dim = 14
     fresh = Freshness()
+    start = {}                             # measured pose + first policy target, saved even if the ramp refuses
     rec = {k: [] for k in ("t", "q_meas", "action_raw", "target", "img_age", "state_age", "latency")}
     n_pub, error = 0, None
 
@@ -455,7 +472,8 @@ def main() -> int:
         log_dir.mkdir(parents=True, exist_ok=True)
         np.savez(log_dir / "act_tilt_run.npz", **{k: np.array(v) for k, v in rec.items()},
                  names=np.array(NAMES + HEAD[: n_dim - 14]),
-                 executed=args.execute, hello=json.dumps(hello), error=str(error or ""))
+                 executed=args.execute, hello=json.dumps(hello), error=str(error or ""),
+                 **{f"start_{k}": v for k, v in start.items()})
         print(f"[bridge] {len(rec['t'])} steps, {n_pub} published -> {log_dir / 'act_tilt_run.npz'}")
         # summary.json: the one file the s2r console card reads (11.19 s2r:deploy)
         lat = np.array(rec["latency"], dtype=float)   # already ms
@@ -473,6 +491,7 @@ def main() -> int:
                    "max_img_age_s": round(float(max(rec["img_age"])), 3) if rec["img_age"] else None,
                    "max_state_age_s": round(float(max(rec["state_age"])), 3) if rec["state_age"] else None,
                    "max_vel": args.max_vel,
+                   "start_deg": {k: dict(zip(NAMES + HEAD, np.round(np.rad2deg(v), 1).tolist())) for k, v in start.items()},
                    **({"max_head_target_minus_measured_deg": round(float(np.rad2deg(d[:, 14:].max())), 2) if both else None,
                        "max_head_vel_deg_s": args.max_head_vel} if n_dim == 16 else {})}
         (log_dir / "summary.json").write_text(json.dumps(summary, indent=1), encoding="utf-8")
@@ -562,10 +581,11 @@ def main() -> int:
         lat = (time.perf_counter() - tc) * 1000
         sa, ia = fresh(tq, ti)
         q, _, tq, ti = inputs()               # ramp from the pose after the first inference, not before it
+        start.update(q_meas=q.copy(), action_raw=raw.copy())
         a0 = np.concatenate([np.clip(raw[:14], lo, hi)] + ([np.clip(raw[14:], hlo, hhi)] if n_dim == 16 else []))
         if n_dim == 16:
             hg = check_start_gap(np.rad2deg(a0[14:]), np.rad2deg(q[14:]), args.max_head_start_gap,
-                                 "deg (--max-head-start-gap)")
+                                 "deg (--max-head-start-gap)", HEAD)
             print(f"[bridge] head start gap {hg:.1f} deg")
         ramp = ramp_targets(q[:14], a0[:14], args.ramp_vel, DT, args.max_ramp_gap)
         print(f"[bridge] start ramp {float(np.abs(a0[:14] - q[:14]).max()):.3f} rad in {len(ramp)} steps "
