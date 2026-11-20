@@ -1,3 +1,8 @@
+최신버전 주소
+https://claude.ai/artifact/J867FUho4dybTmgaFwNzfH
+
+cd ~/bumsu/motion_acq rsync -a user@192.168.0.40:bumsu/motion_acq_vision/outputs/arm4090_<ts>_video outputs/.venv/bin/macq merge-video outputs/arm4090_<ts> --video outputs/arm4090_<ts>_video.venv/bin/macq check-data outputs/arm4090_<ts>_merged
+
 # macq 콘솔 사용 설명서 (arm4090)
 
 macq 콘솔은 데이터 수집에 쓰는 프로그램 여러 개를 창 하나에서 켜고 끄는 운영자 화면이다. Quest 헤드셋, 목(Dynamixel), 센서 글러브(Nova 2), OpenArm 양팔, RH56F1 양손, 녹화기를 각각 카드 하나로 보여 준다. 터미널을 여러 개 띄울 필요 없이 버튼을 누르면 콘솔이 정해진 명령을 대신 실행하고 상태를 읽어 화면에 표시한다.
@@ -383,6 +388,7 @@ MACQ_STATION=arm4090 .venv/bin/macq console --real
 - 장갑 드라이버와 SenseCom 에는 콘솔의 [모두 정지]가 닿지 않는다(`setsid` 로 따로 뜸). [콘솔 종료] 때만 정리된다.
 - 장갑은 한 번에 한 PC 에만 붙는다. 다른 PC 의 SenseCom 을 먼저 닫는다.
 - 지금 손 제어 방식은 `direct`(SDK 값으로 손을 움직임)이며 보정은 SDK 보정 하나뿐이다. 패널 안 접힌 "이전 방식 보정"은 `configs/hands/nova2_to_rh56f1.yaml` 의 `method` 를 바꿨을 때만 쓴다.
+- bash ~/bumsu/motion_acq/scripts/nova2.sh down 연결이 잘 안될 때 이 명령어로 강제 종료후 다시 시도
 
 ### 로봇 팔 (OpenArm, 오른팔 can0 · 왼팔 can1)
 
