@@ -428,6 +428,7 @@ def main() -> int:
     n_dim = 14
     fresh = Freshness()
     start = {}                             # measured pose + first policy target, saved even if the ramp refuses
+    last_jpg, frames = [None], []          # (step, camera JPEG) of every policy query -> policy_input.mp4 after the run
     rec = {k: [] for k in ("t", "q_meas", "action_raw", "target", "img_age", "state_age", "latency")}
     n_pub, error = 0, None
 
@@ -448,6 +449,7 @@ def main() -> int:
         if bgr.shape[:2] not in CAM_SIZES:
             raise RuntimeError(f"camera frame {bgr.shape[1]}x{bgr.shape[0]}, expected 1280x720 or 848x480")
         rgb = cv2.resize(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB), (W, H), interpolation=cv2.INTER_AREA)
+        last_jpg[0] = jpg
         return q, rgb.tobytes(), tq, ti
 
     def send(k, q, qd):
@@ -477,6 +479,7 @@ def main() -> int:
         np.savez(log_dir / "act_tilt_run.npz", **{k: np.array(v) for k, v in rec.items()},
                  names=np.array(NAMES + HEAD[: n_dim - 14]),
                  executed=args.execute, hello=json.dumps(hello), error=str(error or ""),
+                 video_steps=np.array([k for k, _ in frames], dtype=int),
                  **{f"start_{k}": v for k, v in start.items()})
         print(f"[bridge] {len(rec['t'])} steps, {n_pub} published -> {log_dir / 'act_tilt_run.npz'}")
         # summary.json: the one file the s2r console card reads (11.19 s2r:deploy)
@@ -499,6 +502,12 @@ def main() -> int:
                    **({"max_head_target_minus_measured_deg": round(float(np.rad2deg(d[:, 14:].max())), 2) if both else None,
                        "max_head_vel_deg_s": args.max_head_vel} if n_dim == 16 else {})}
         (log_dir / "summary.json").write_text(json.dumps(summary, indent=1), encoding="utf-8")
+        if frames:   # after the run, so the 30 Hz loop pays nothing; same decode + resize as the policy input
+            vw = cv2.VideoWriter(str(log_dir / "policy_input.mp4"), cv2.VideoWriter_fourcc(*"avc1"), 1 / DT, (W, H))
+            for _, jpg in frames:
+                vw.write(cv2.resize(cv2.imdecode(np.frombuffer(jpg, np.uint8), cv2.IMREAD_COLOR), (W, H),
+                                    interpolation=cv2.INTER_AREA))
+            vw.release()
 
     try:
         proc = launch_server(args, key)
@@ -586,6 +595,7 @@ def main() -> int:
         sa, ia = fresh(tq, ti)
         q, _, tq, ti = inputs()               # ramp from the pose after the first inference, not before it
         start.update(q_meas=q.copy(), action_raw=raw.copy())
+        frames.append((0, last_jpg[0]))
         a0 = np.concatenate([np.clip(raw[:14], lo, hi)] + ([np.clip(raw[14:], hlo, hhi)] if n_dim == 16 else []))
         if n_dim == 16:
             hg = check_start_gap(np.rad2deg(a0[14:]), np.rad2deg(q[14:]), args.max_head_start_gap,
@@ -622,6 +632,7 @@ def main() -> int:
             q, img, tq, ti = inputs()
             tc = time.perf_counter()
             raw = call(conn, img, q, False, INFER_TIMEOUT_S)
+            frames.append((k, last_jpg[0]))
             lat = (time.perf_counter() - tc) * 1000
             sa, ia = fresh(tq, ti)            # again after the reply: inference time counts
             if k == n_ramp:                   # policy hand-over: its next target must sit next to the ramp's end
