@@ -81,7 +81,7 @@ ap.add_argument("--max_ramp_gap", type=float, default=0.25, help="rad: env refus
 ap.add_argument("--max_acc", type=float, default=0.0, help="rad/s^2 per arm joint on the published target velocity (0 = off)")
 ap.add_argument("--n_action_steps", type=int, default=0, help="execute this many actions of each chunk (0 = the checkpoint's)")
 ap.add_argument("--temporal_ensemble", type=float, default=0.0, help="ACT temporal ensembling coeff (0 = off; e.g. 0.01, negative favors newer chunks): query every step")
-ap.add_argument("--record", type=int, default=0, help="save Kit-replay states (state_full/run/beads_track npz) of OK and FAIL envs")
+ap.add_argument("--record", type=int, default=0, help="save Kit-replay states (state_full/run/beads_track npz): 1 = OK + a few FAIL envs, 2 = every env (~0.5 MB each)")
 ap.add_argument("--bank", default="", help="tilt bank npz (default: the env cfg's tilt_bank_path)")
 ap.add_argument("--lerobot_py", default=next((p for p in (Path.home() / "rl_ws/venvs/lerobot_il/bin/python",
                                                            Path.home() / "lerobot_il/.venv/bin/python") if p.exists()), ""))
@@ -762,6 +762,8 @@ def save_records(out: Path, name: str, U, rows: list[dict], recd: dict) -> None:
     ok = [r["env"] for r in rows if r["success"]][:8]
     fail = sorted((r for r in rows if not r["success"] and not r["phys_err"]), key=lambda r: -r["n_in_rcv"])
     pick = ok + [r["env"] for r in fail[:2]] + [r["env"] for r in fail if r["n_in_rcv"] == 0][:2]
+    if A.record == 2:   # 11.21 user: typical failure videos too -> keep every env, choose after the run
+        pick = [r["env"] for r in rows if not r["phys_err"]]
     arr = {k: np.repeat(np.stack(v), 2, axis=0) for k, v in recd.items()}
     jn = np.array(list(U.robot.data.joint_names))
     base = name[: -len("_env0")]
