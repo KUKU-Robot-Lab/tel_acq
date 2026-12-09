@@ -15,3 +15,20 @@ ros_ws/build/
 ros_ws/install/
 ros_ws/log/
 ros_ws/external/
+
+# --- 12.10 재업로드: LFS·대용량 후보 차단 (로봇 메시는 ~/r2s/robot_descriptions 에서 연결) ---
+assets/openarm/openarm_description/assets/robot/*/mesh/
+*.usd
+*.usdc
+*.db3
+*.mcap
+*.h5
+*.hdf5
+*.mp4
+*.gif
+*.bag
+*.npy
+*.pt
+*.pth
+*.onnx
+*.ckpt
