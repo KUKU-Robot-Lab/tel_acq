@@ -6,7 +6,7 @@ mode 0 until it touches, its angle target is pinned at the measured angle, force
 switches to mode 1 (force closed loop) and holds; then back to mode 0 and open. Prints the switch
 latency (request -> /hand_<s>/finger_mode), the held force, and how far the finger moved at each switch.
 
-    source /opt/ros/humble/setup.bash; source ~/rl_ws/robot_control/ros_ws/install/setup.bash
+    source /opt/ros/humble/setup.bash; source ~/robot_driver/ros_ws/install/setup.bash
     ROS_DOMAIN_ID=126 python3 scripts/hand_mode_switch_check.py --side right --finger index --force 400
 """
 

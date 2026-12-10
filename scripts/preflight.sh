@@ -57,8 +57,8 @@ for c in can0 can1; do
   grep -q "bitrate 1000000" <<<"$d"     || why+=("bitrate≠1M")
   grep -q "dbitrate 5000000" <<<"$d"    || why+=("dbitrate≠5M")
   [ ${#why[@]} -eq 0 ] && ok "$c UP · FD · ERROR-ACTIVE · 1M/5M" \
-    || bad "$c: ${why[*]}" "python3 ~/rl_ws/sim2real/scripts/setup/can_up.py can0 can1   (바꿀 것 미리 보기)" \
-                           "python3 ~/rl_ws/sim2real/scripts/setup/can_up.py can0 can1 --execute" \
+    || bad "$c: ${why[*]}" "python3 ~/drl_s2r/scripts/setup/can_up.py can0 can1   (바꿀 것 미리 보기)" \
+                           "python3 ~/drl_s2r/scripts/setup/can_up.py can0 can1 --execute" \
                            "팔 프로그램이 CAN 을 쓰는 중에는 내리지 않는다"
 done
 

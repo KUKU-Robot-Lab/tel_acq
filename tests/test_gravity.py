@@ -19,8 +19,8 @@ HOME = {
     "right": np.array([-1.2127, 0.2026, 0.6538, 1.7608, 0.3791, 0.5785, 0.6646]),
     "left": np.array([1.2127, -0.2026, -0.6538, 1.7608, -0.3791, -0.5785, -0.6646]),
 }
-RC_KINEMATICS = Path.home() / "rl_ws/robot_control/src/robot_control/kinematics.py"
-HDGP_URDF = Path.home() / "rl_ws/hdgp/assets/robot/openarm_rh56f1_bi_rl/openarm_rh56f1_bi_rl.urdf"
+RC_KINEMATICS = Path.home() / "robot_driver/src/robot_control/kinematics.py"
+HDGP_URDF = Path.home() / "learning_ws/drl_ws/assets/robot/openarm_rh56f1_bi_rl/openarm_rh56f1_bi_rl.urdf"
 S2R_PAYLOAD = {"left": [0.1915800, 0.020847, 0.011958, 0.179547],
                "right": [0.1915800, 0.014897, -0.031431, 0.179734]}  # pd_rh56f1_exec.yaml
 

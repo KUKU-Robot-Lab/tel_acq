@@ -737,14 +737,14 @@ def test_direction_describe():
 STREAMER_FAILURE_10_04 = """[21:24:17] ERROR - OpenArm command streamer failed: OpenArm right joint7 following error 0.351 rad exceeds 0.350 rad.
 [21:24:17] ERROR - Arms not returned home (streamer failed: OpenArmJointStreamer failed).
 Traceback (most recent call last):
-  File "/home/user/rl_ws/motion_acq/src/motion_acq/real/openarm/driver.py", line 467, in _run
+  File "/home/user/r2s/tel_acq/src/motion_acq/real/openarm/driver.py", line 467, in _run
     raise RuntimeError(
 RuntimeError: OpenArm right joint7 following error 0.351 rad exceeds 0.350 rad.
 
 The above exception was the direct cause of the following exception:
 
 Traceback (most recent call last):
-  File "/home/user/rl_ws/motion_acq/src/motion_acq/real/streamer.py", line 179, in raise_if_failed
+  File "/home/user/r2s/tel_acq/src/motion_acq/real/streamer.py", line 179, in raise_if_failed
     raise RuntimeError(f"{type(self).__name__} failed") from self._error
 RuntimeError: OpenArmJointStreamer failed""".splitlines()
 

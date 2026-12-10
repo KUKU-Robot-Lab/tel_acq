@@ -16,7 +16,7 @@ DISTRO="${ROS_DISTRO:-}"
 if [[ -z "$DISTRO" ]]; then
   for d in humble jazzy; do [[ -f "/opt/ros/$d/setup.bash" ]] && DISTRO="$d" && break; done
 fi
-RC_WS="${ROBOT_CONTROL_WS:-$HOME/rl_ws/robot_control/ros_ws/install}"
+RC_WS="${ROBOT_CONTROL_WS:-$HOME/robot_driver/ros_ws/install}"
 
 export ROS_DOMAIN_ID=177 ROS_LOCALHOST_ONLY=1  # the fakes refuse anything else
 set +u

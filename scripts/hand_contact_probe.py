@@ -14,7 +14,7 @@ MOVES THE REAL HAND: run only with the operator's approval, the hand driver up
 (rh56f1_driver.py --side <s>, ROS_DOMAIN_ID=126) and nothing else commanding the hand
 (console hand [끄기]). Only the chosen finger moves; the others hold (-1).
 
-    source /opt/ros/humble/setup.bash; source ~/rl_ws/robot_control/ros_ws/install/setup.bash
+    source /opt/ros/humble/setup.bash; source ~/robot_driver/ros_ws/install/setup.bash
     ROS_DOMAIN_ID=126 python3 scripts/hand_contact_probe.py --side left --finger index   # or thumb_2, thumb_1
 
 Trials: find the contact (slow close from open); depth (target 0..80 registers past the contact,

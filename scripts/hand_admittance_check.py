@@ -14,7 +14,7 @@ trial the held force against the expected stiffness x penetration (below 800 g; 
 second of the hold) and the command -> force delay. Pass per trial: held within 25 % (or the hold band) of
 expected, range < 100 g, peak < 1200 g, current < 800 mA.
 
-    source /opt/ros/humble/setup.bash; source ~/rl_ws/robot_control/ros_ws/install/setup.bash
+    source /opt/ros/humble/setup.bash; source ~/robot_driver/ros_ws/install/setup.bash
     ROS_DOMAIN_ID=126 python3 scripts/hand_admittance_check.py --side right
 """
 
@@ -49,7 +49,7 @@ ABORT_G = 1500.0   # a trial opens the finger past this force over rest
 ABORT_MA = 950.0   # ... or this current (driver limit 800 mA)
 JOINTS = ("index_1", "middle_1", "ring_1", "pinky_1", "thumb_2")
 PENETRATIONS = {"thumb_2": "0.05,0.1,0.2"}   # thumb_2 range ~0.47 rad
-CONTRACT = ROOT.parent / "robot_control" / "components" / "rh56f1.yaml"
+CONTRACT = ROOT.parent / "../robot_driver" / "components" / "rh56f1.yaml"
 
 
 def contract_admittance() -> dict:

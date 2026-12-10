@@ -18,7 +18,7 @@ from motion_acq.cpu import (
     request_fifo,
 )
 
-S2R_CPU_PLAN = Path.home() / "rl_ws/sim2real/deploy/policy_control/policy_control/cpu_plan.py"
+S2R_CPU_PLAN = Path.home() / "drl_s2r/deploy/policy_control/policy_control/cpu_plan.py"
 
 
 def smt(physical: int) -> Topology:

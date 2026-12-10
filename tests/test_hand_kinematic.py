@@ -62,7 +62,7 @@ def test_a_pinch_puts_the_robot_tips_together(retargeter, pose, finger):
     angles = with_model(angles)
     step = run(retargeter, angles)
     assert retargeter.method_used == "kinematic"
-    urdf = __import__("pathlib").Path.home() / "rl_ws/urdf/vendor/RH56F1/RH56F1_L/urdf/RH56F1_L.urdf"
+    urdf = __import__("pathlib").Path.home() / "r2s/robot_descriptions/vendor/RH56F1/RH56F1_L/urdf/RH56F1_L.urdf"
     if urdf.exists():
         assert TipFk(urdf).tip_distance(step.q_command, finger) < 0.008
 

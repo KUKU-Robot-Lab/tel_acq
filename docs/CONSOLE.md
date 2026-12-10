@@ -7,7 +7,7 @@ cd ~/bumsu/motion_acq rsync -a user@192.168.0.40:bumsu/motion_acq_vision/outputs
 
 macq 콘솔은 데이터 수집에 쓰는 프로그램 여러 개를 창 하나에서 켜고 끄는 운영자 화면이다. Quest 헤드셋, 목(Dynamixel), 센서 글러브(Nova 2), OpenArm 양팔, RH56F1 양손, 녹화기를 각각 카드 하나로 보여 준다. 터미널을 여러 개 띄울 필요 없이 버튼을 누르면 콘솔이 정해진 명령을 대신 실행하고 상태를 읽어 화면에 표시한다.
 
-이 문서는 `~/bumsu/motion_acq` 사본(브랜치 `bumsu/wrist-cam`) 기준이다. 원본 `~/rl_ws/motion_acq` 와 다른 점은 [원본과 다른 점](#원본과-다른-점)에 모았다. 근거 코드 위치는 `파일:줄` 로 적었다(11.17 작업 트리 기준).
+이 문서는 `~/bumsu/motion_acq` 사본(브랜치 `bumsu/wrist-cam`) 기준이다. 원본 `~/r2s/tel_acq` 와 다른 점은 [원본과 다른 점](#원본과-다른-점)에 모았다. 근거 코드 위치는 `파일:줄` 로 적었다(11.17 작업 트리 기준).
 
 ## 목차
 
@@ -212,8 +212,8 @@ ip -details link show can1
 **올리기 방법 A: s2r 스크립트 (비밀번호 없이)**
 
 ```bash
-python3 ~/rl_ws/sim2real/scripts/setup/can_up.py can0 can1            # 바꿀 것만 보여 준다
-python3 ~/rl_ws/sim2real/scripts/setup/can_up.py can0 can1 --execute  # 필요한 링크만 다시 올린다
+python3 ~/drl_s2r/scripts/setup/can_up.py can0 can1            # 바꿀 것만 보여 준다
+python3 ~/drl_s2r/scripts/setup/can_up.py can0 can1 --execute  # 필요한 링크만 다시 올린다
 ```
 
 이미 맞게 올라와 있는 링크는 건드리지 않는다. `/etc/sudoers.d/s2r-can` 이 이 세 줄의 `ip` 명령만 비밀번호 없이 허용한다(이 PC 에 설치되어 있다).
@@ -576,7 +576,7 @@ macq teleop-record --device meta --robot openarm_rh56f1 --side <arm_side> \
 | `logs/nova2/` | 장갑 드라이버·SenseCom 로그 |
 | `outputs/arm4090_<시각>/` | 녹화 데이터셋(LeRobot v3). `logs/teleop_record.log` 에 타이밍 진단이 남는다 |
 
-`outputs` 는 원본 `~/rl_ws/motion_acq/outputs` 를 가리키는 심볼릭 링크다. 두 사본의 녹화가 같은 곳에 쌓인다.
+`outputs` 는 원본 `~/r2s/tel_acq/outputs` 를 가리키는 심볼릭 링크다. 두 사본의 녹화가 같은 곳에 쌓인다.
 
 ---
 
@@ -625,7 +625,7 @@ scripts/nova2.sh down
 
 ### 두 콘솔을 함께 띄울 수 없다
 
-원본(`~/rl_ws/motion_acq`)과 사본(`~/bumsu/motion_acq`) 콘솔은 같은 포트 8790 과 같은 장치를 쓴다. 한 번에 하나만 띄운다.
+원본(`~/r2s/tel_acq`)과 사본(`~/bumsu/motion_acq`) 콘솔은 같은 포트 8790 과 같은 장치를 쓴다. 한 번에 하나만 띄운다.
 
 ---
 
@@ -659,7 +659,7 @@ rsync -a user@192.168.0.40:bumsu/motion_acq_vision/outputs/arm4090_<ts>_video ou
 
 ## 원본과 다른 점
 
-| 기능 | 원본 `~/rl_ws/motion_acq` | 이 사본 |
+| 기능 | 원본 `~/r2s/tel_acq` | 이 사본 |
 |---|---|---|
 | 녹화 카메라 | quest-view 가 돌 때 머리 카메라만 | 머리 + 손목 D405 두 대(실기) |
 | 콘솔 종료 | 장갑 드라이버·SenseCom 이 남는다 | `nova2.sh down` 으로 정리 |
@@ -667,7 +667,7 @@ rsync -a user@192.168.0.40:bumsu/motion_acq_vision/outputs/arm4090_<ts>_video ou
 | 손 노드 코드 | 원본 `ros_ws/install` | 사본 코드를 먼저 읽는다 |
 | 녹화 데이터 검진 | 없음 | `macq check-data` |
 
-`ros_ws/build`, `install`, `log`, `external` 과 `outputs` 는 원본을 가리키는 심볼릭 링크다. 원본에서 `colcon build` 를 하면 사본도 바뀐다. 자세한 비교는 `~/rl_ws/report/misc/misc_motion_acq_console_diff_1117.html` 에 있다.
+`ros_ws/build`, `install`, `log`, `external` 과 `outputs` 는 원본을 가리키는 심볼릭 링크다. 원본에서 `colcon build` 를 하면 사본도 바뀐다. 자세한 비교는 `~/learning_ws/report/misc/misc_motion_acq_console_diff_1117.html` 에 있다.
 
 ---
 

@@ -18,7 +18,7 @@ from motion_acq.robots.registry import load_embodiment, resolve_home_q
 
 ROOT = Path(__file__).resolve().parents[1]
 PATHS = ROOT / "configs" / "paths"
-S2R_PATHS = Path.home() / "rl_ws/sim2real/deploy/policy_control/paths"
+S2R_PATHS = Path.home() / "drl_s2r/deploy/policy_control/paths"
 
 
 def home_of(side: str) -> np.ndarray:

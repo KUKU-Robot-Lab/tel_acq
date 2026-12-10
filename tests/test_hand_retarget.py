@@ -290,7 +290,7 @@ def test_pinch_targets_are_where_the_rh56f1_tips_meet():
     from motion_acq.hand.fk import TipFk
 
     for side in "RL":
-        urdf = Path.home() / f"rl_ws/urdf/vendor/RH56F1/RH56F1_{side}/urdf/RH56F1_{side}.urdf"
+        urdf = Path.home() / f"r2s/robot_descriptions/vendor/RH56F1/RH56F1_{side}/urdf/RH56F1_{side}.urdf"
         if not urdf.exists():
             pytest.skip("vendor URDF not on this host")
         fk = TipFk(urdf)

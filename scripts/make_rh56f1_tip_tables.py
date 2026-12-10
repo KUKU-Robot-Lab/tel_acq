@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """RH56F1 fingertip tables for the kinematic retargeting (motion_acq.hand.kinematic).
 
-    .venv/bin/python scripts/make_rh56f1_tip_tables.py [~/rl_ws/urdf/vendor/RH56F1]
+    .venv/bin/python scripts/make_rh56f1_tip_tables.py [~/r2s/robot_descriptions/vendor/RH56F1]
 
 Writes configs/hands/rh56f1_tips_<side>.npz from the vendor URDFs (RH56F1_R / RH56F1_L):
 each finger's tip over its joint (0..1.5286 rad, 0.004 step), the thumb tip over thumb_1
@@ -23,7 +23,7 @@ URDF_NAME = {"index": "index", "middle": "middle", "ring": "ring", "pinky": "lit
 
 
 def main(argv: list[str]) -> int:
-    root = Path(argv[1]).expanduser() if len(argv) > 1 else Path.home() / "rl_ws/urdf/vendor/RH56F1"
+    root = Path(argv[1]).expanduser() if len(argv) > 1 else Path.home() / "r2s/robot_descriptions/vendor/RH56F1"
     finger_q = np.arange(0.0, 1.5285594 + 1e-9, 0.004)
     t1 = np.arange(0.6, 2.0943951 + 1e-9, 0.01)
     t2 = np.arange(0.0, 0.474555 + 1e-9, 0.005)

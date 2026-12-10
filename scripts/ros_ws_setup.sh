@@ -7,7 +7,7 @@
 # senseglove_ros (MIT, Adjuvo) is cloned into ros_ws/external/ on the branch
 # matching $ROS_DISTRO (humble | jazzy) and is not part of this repo.
 # rh56f1_interfaces comes from robot_control (ROBOT_CONTROL_WS, default
-# ~/rl_ws/robot_control/ros_ws/install), the same build the s2r stack uses.
+# ~/robot_driver/ros_ws/install), the same build the s2r stack uses.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -19,7 +19,7 @@ if [[ -z "$DISTRO" ]]; then
   for d in humble jazzy; do [[ -f "/opt/ros/$d/setup.bash" ]] && DISTRO="$d" && break; done
 fi
 [[ -n "$DISTRO" ]] || { echo "error: no ROS 2 under /opt/ros" >&2; exit 1; }
-RC_WS="${ROBOT_CONTROL_WS:-$HOME/rl_ws/robot_control/ros_ws/install}"
+RC_WS="${ROBOT_CONTROL_WS:-$HOME/robot_driver/ros_ws/install}"
 
 # Pinned third-party revisions (bump deliberately after reviewing upstream changes).
 # humble: the humble branch head (80e2ff9) ships libsgcore built on Ubuntu 24.04

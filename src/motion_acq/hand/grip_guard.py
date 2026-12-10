@@ -14,7 +14,7 @@ little. Opening is never limited, so the finger follows the operator as soon as 
 All joints close towards larger rad (fingers curl, thumb_2 bends, thumb_1 swings across the
 palm), so the guard is an upper bound per joint.
 
-Two additions from the literature (rl_ws/repo/teleop_refs, 10.06):
+Two additions from the literature (learning_ws/repo/teleop_refs, 10.06):
 * Contact speed (Tan, Xie, Correll, arXiv 2603.08988, RH56DFX): the hand does not slow down
   before contact, so the force overshoot past its force threshold grows with the commanded speed
   (up to +1618 % at full speed, small at 1/40 of it); fast in free space, slow in contact removes

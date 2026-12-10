@@ -63,7 +63,7 @@ def _ros_command(command: str, *, fake: bool) -> list[str]:
     )
     if not distro:
         raise SystemExit("no ROS 2 under /opt/ros (hands need it)")
-    rc_ws = os.environ.get("ROBOT_CONTROL_WS", str(Path.home() / "rl_ws/robot_control/ros_ws/install"))
+    rc_ws = os.environ.get("ROBOT_CONTROL_WS", str(Path.home() / "robot_driver/ros_ws/install"))
     env = f"export ROS_DOMAIN_ID={FAKE_DOMAIN} ROS_LOCALHOST_ONLY=1; " if fake else ""
     script = (
         f"set +u; source /opt/ros/{distro}/setup.bash; source {rc_ws}/setup.bash; "

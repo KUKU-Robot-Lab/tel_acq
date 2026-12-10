@@ -9,7 +9,7 @@ Order: open all -> each finger alone closes to its manual limit and reopens (oth
 reports the reached register, the error to the target, the time to get there, peak force / current and
 the master's position-guard trips (ecat_status has no trips, so a pinned axis shows as a large error).
 
-    source /opt/ros/humble/setup.bash; source ~/rl_ws/robot_control/ros_ws/install/setup.bash
+    source /opt/ros/humble/setup.bash; source ~/robot_driver/ros_ws/install/setup.bash
     ROS_DOMAIN_ID=126 python3 scripts/hand_rom_check.py --side left
 """
 

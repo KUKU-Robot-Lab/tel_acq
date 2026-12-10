@@ -18,7 +18,7 @@ renamed for the OpenArm driver, hands fixed open (thumb_1 1.57 rad), head
 fixed, TCP = palm sensor frame (right (0.08, -0.30, 0.45) m at home), home and
 IK posture = sim2real `rh56f1_aglt`. Every link matches the hdgp model within
 1e-9 m; `--check` (also a test) fails if the hdgp asset changes. Meshes are
-referenced from `~/rl_ws/urdf` like the hdgp asset; IK does not load them.
+referenced from `~/r2s/robot_descriptions` like the hdgp asset; IK does not load them.
 `--robot` defaults to the station's `recording.robot`.
 
 Select the station per shell: `export MACQ_STATION=arm4090`. Run commands from
@@ -60,7 +60,7 @@ The main development checkout is the local 5090 PC. Commit and push there to
 `origin` is a personal mirror. The stations only pull:
 
 ```bash
-cd ~/rl_ws/motion_acq && git pull   # main tracks kuku/main
+cd ~/r2s/tel_acq && git pull   # main tracks kuku/main
 ```
 
 ## CAN per station

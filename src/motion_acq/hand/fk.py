@@ -5,7 +5,7 @@ the thumb tip meets a finger tip only for one combination of thumb rotation, thu
 finger curl. Joints use the hand map names (thumb_1, thumb_2, index_1, ..., pinky_1); the
 distal joints follow through the URDF mimic tags.
 
-    python -m motion_acq.hand.fk ~/rl_ws/urdf/vendor/RH56F1/RH56F1_R/urdf/RH56F1_R.urdf
+    python -m motion_acq.hand.fk ~/r2s/robot_descriptions/vendor/RH56F1/RH56F1_R/urdf/RH56F1_R.urdf
 """
 
 from __future__ import annotations

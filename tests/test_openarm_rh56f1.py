@@ -15,7 +15,7 @@ from motion_acq.real.registry import REAL_ROBOT_NAMES
 from motion_acq.robots.registry import load_embodiment, resolve_home_q
 
 ROOT = Path(__file__).resolve().parents[1]
-HDGP_URDF = Path.home() / "rl_ws/hdgp/assets/robot/openarm_rh56f1_bi_rl/openarm_rh56f1_bi_rl.urdf"
+HDGP_URDF = Path.home() / "learning_ws/drl_ws/assets/robot/openarm_rh56f1_bi_rl/openarm_rh56f1_bi_rl.urdf"
 
 
 @pytest.fixture(scope="module")

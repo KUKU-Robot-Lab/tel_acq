@@ -2,7 +2,7 @@
 """Build the arm4090 teleop URDF (OpenArm + RH56F1 + head) from the hdgp asset.
 
     .venv/bin/python scripts/build_openarm_rh56f1_urdf.py \
-        [--src ~/rl_ws/hdgp/assets/robot/openarm_rh56f1_bi_rl/openarm_rh56f1_bi_rl.urdf]
+        [--src ~/learning_ws/drl_ws/assets/robot/openarm_rh56f1_bi_rl/openarm_rh56f1_bi_rl.urdf]
 
 Changes from the hdgp asset, nothing else:
 - arm joints r_aj_i / l_aj_i -> openarm_<side>_joint<i> (the OpenArm driver and
@@ -12,7 +12,7 @@ Changes from the hdgp asset, nothing else:
   drives the arms only; the hand pose is baked into the fixed origins;
 - adds openarm_<side>_hand_tcp, a fixed child of <r|l>_hl_palm_sensor with an
   identity offset (the palm contact frame used by sim2real).
-Meshes stay where the hdgp asset points (file:///home/user/rl_ws/urdf/...);
+Meshes stay where the hdgp asset points (file:///home/user/r2s/robot_descriptions/...);
 IK loads the URDF without meshes, only visualisation needs them.
 The output header records the source path and sha256; --check verifies that
 the committed URDF matches a fresh build.
@@ -30,7 +30,7 @@ import numpy as np
 from scipy.spatial.transform import Rotation
 
 ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_SRC = Path.home() / "rl_ws/hdgp/assets/robot/openarm_rh56f1_bi_rl/openarm_rh56f1_bi_rl.urdf"
+DEFAULT_SRC = Path.home() / "learning_ws/drl_ws/assets/robot/openarm_rh56f1_bi_rl/openarm_rh56f1_bi_rl.urdf"
 OUT = ROOT / "assets" / "openarm_rh56f1" / "openarm_rh56f1.urdf"
 SIDES = {"r": "right", "l": "left"}
 # sim2real contract hand_home (RH56F1 open) and head at zero; mimic joints follow.

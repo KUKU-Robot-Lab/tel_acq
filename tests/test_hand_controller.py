@@ -281,7 +281,7 @@ def test_calibration_for_other_joints_is_rejected():
         HandRetargeter(CONFIG, dataclasses.replace(cal, models={**cal.models, "ring": ring}), HAND_MAP, "right")
 
 
-SIM2REAL = Path.home() / "rl_ws/sim2real/deploy/policy_control"
+SIM2REAL = Path.home() / "drl_s2r/deploy/policy_control"
 
 
 @pytest.mark.skipif(not (SIM2REAL / "policy_control/rh56f1_map.py").exists(), reason="sim2real not present")

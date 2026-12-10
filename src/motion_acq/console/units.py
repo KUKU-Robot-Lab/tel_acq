@@ -443,7 +443,7 @@ def hand_driver(station: Station, mode: str, side: str) -> Launch:
         raise UnitError(f"손 드라이버 없음: hands.driver ({script}) 를 확인할 것")
     import os
 
-    rc_ws = os.environ.get("ROBOT_CONTROL_WS", str(Path.home() / "rl_ws/robot_control/ros_ws/install"))
+    rc_ws = os.environ.get("ROBOT_CONTROL_WS", str(Path.home() / "robot_driver/ros_ws/install"))
     distro = os.environ.get("ROS_DISTRO") or next(
         (d for d in ("humble", "jazzy") if Path(f"/opt/ros/{d}/setup.bash").exists()), "humble")
     command = (f"set +u; source /opt/ros/{distro}/setup.bash; source {rc_ws}/setup.bash; "
