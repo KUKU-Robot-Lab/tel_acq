@@ -32,7 +32,7 @@ from motion_acq.hand.rh56f1 import N_SLOTS, load_rh56f1_map
 
 def _hand_contract():
     """robot_control.rh56f1_hand: the driver's canonical admittance (contract components/rh56f1.yaml)."""
-    src = Path(os.environ.get("RL_WS", Path.home() / "rl_ws")) / "robot_control" / "src"
+    src = Path(os.environ.get("ROBOT_DRIVER", Path.home() / "robot_driver")) / "src"
     if str(src) not in sys.path:
         sys.path.insert(0, str(src))
     import robot_control.rh56f1_hand as hand  # noqa: PLC0415
