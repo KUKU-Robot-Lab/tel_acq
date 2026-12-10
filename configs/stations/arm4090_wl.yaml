@@ -1,0 +1,145 @@
+# arm4090 rig with the left wrist D405 only (11.26). Copy of arm4090.yaml; committed 12.10.
+# Select with: MACQ_STATION=arm4090_wl macq <command>. Uses ~/r2s/tel_acq on the 4090, not bumsu's copy.
+# STEP 1 scope: Meta Quest -> OpenArm arms (J1-J7) only. The OpenArm J8
+# gripper motor is not connected; the end effector is RH56F1 (both arms, EtherCAT, controlled outside motion_acq).
+# Values marked VERIFY must be checked on the station before real teleop.
+
+station: arm4090_wl
+
+# The head RealSense belongs to macq quest-view (shown in the headset); the
+# recorder takes the same frames from it over TCP (camera type quest-view).
+# The console starts quest-view at this size. D435i colour: 4:3 modes crop the
+# sensor sides (640x480 = 55.7 x 43.3 deg); 848x480 keeps the full width
+# (70.0 x 43.3 deg, measured 10.11) so the whole table is in view.
+cameras:
+  head:
+    type: quest-view
+    index_or_path: "127.0.0.1:47126"
+    width: 848
+    height: 480
+    fps: 30
+  # 11.26 user: only one D405 is connected (serial 255323073425, now mounted on the LEFT wrist,
+  # plugged into the 4090). The right wrist D405 (254723073430) is not connected, so no right_wrist.
+  left_wrist:
+    type: opencv
+    index_or_path: /dev/v4l/by-id/usb-Intel_R__RealSense_TM__Depth_Camera_405_Intel_R__RealSense_TM__Depth_Camera_405_255323073425-video-index4
+    width: 640
+    height: 480
+    fps: 30
+
+# bumsu 11.18: the Quest 3, the head D435i and the wrist D405s are plugged into the vision PC (4090);
+# the console, arms, hands, neck, gloves and the recorder stay here (5090). In real mode the console
+# starts quest-view and macq record-video there over ssh, the arms and neck take poses from it, and
+# macq merge-video joins the two datasets later. Remove this section to run everything on one PC.
+vision:
+  host: 192.168.0.40           # 4090 wired LAN
+  ssh: user@192.168.0.40       # key login from this PC (BatchMode)
+  root: ~/r2s/tel_acq
+  console_host: 192.168.0.50   # this PC: may POST /front and /view to quest-view
+  video_control_port: 47130    # UDP: teleop-record -> record-video episode start/save/discard (11.19)
+
+recording:
+  device: meta
+  cameras: []
+  fps: 30
+  robot: openarm_rh56f1
+  # Head and hand processes stream to the recorder over UDP (localhost); every
+  # listed stream is required while recording. Start them with
+  #   macq head --udp-target 127.0.0.1:47101
+  #   hand_node -p udp_target:=127.0.0.1:47111 (right) / 47112 (left)
+  # or record arms only with teleop-record --no-sidecars.
+  sidecars:
+    head: 47101
+    hand_right: 47111
+    hand_left: 47112
+
+robots:
+  openarm_rh56f1:
+    backend: openarm_can
+    home_pose: rh56f1_aglt  # sim2real home (hands open); start anchor for teleop
+    gripper:
+      enabled: false
+    # 10.06 user: on the arm start the RH56F1 hands close (fist), the arm plays its stored path to home, then
+    # the hands open and follow the gloves; on the stop the hands close again before the path to rest.
+    # UDP port of each hand node (motion_acq.hand_link); the arm refuses its path if a hand does not answer
+    # or is not closed within wait_s.
+    hand_link: {right: 47161, left: 47162, wait_s: 15.0}
+    can:
+      # arm4090: can0 = right arm, can1 = left arm (PCAN-USB Pro FD, sim2real docs/HOST_arm4090.md).
+      # The s2r stack owns these links: never reconfigure them from motion_acq.
+      fd: true
+      bitrate: 1000000
+      dbitrate: 5000000
+      left_port: can1
+      right_port: can0
+      auto_repair: false
+
+meta_quest:
+  connection:
+    # Wired (default): scripts/quest_usb.sh forward, then 127.0.0.1.
+    # Wi-Fi: put this station's Quest IP here instead.
+    quest_ip: "127.0.0.1"
+    tcp_port: 65432
+    sync_port: 42000
+    connect_retry_s: 1.0
+  health:
+    frame_stale_timeout_s: 0.25
+
+# STEP 2 head: XC330 x2 on a U2D2. Values from sim2real config/head_home_rh56f1.yaml
+# (home pose matching the 5090 view, motor EEPROM Homing Offset pan +1024 / tilt -1024).
+# The serial port is shared with s2r: only one process may open it at a time.
+head:
+  port: /dev/serial/by-id/usb-FTDI_USB__-__Serial_Converter_FT763P8T-if00-port0
+  baud: 1000000
+  rate_hz: 50
+  pan:
+    id: 1
+    home_deg: -2.9
+    range_deg: 20.0   # STEP 2 first window; widen after verification
+    sign: 1           # verified 10.04 in the headset and on the frames: encoder + turns the camera left
+                      # (the first direction check misread it: auto exposure broke phase correlation)
+  tilt:
+    id: 2
+    home_deg: 71.8
+    range_deg: 15.0
+    range_up_deg: 75.8  # window top -4.0: the camera ~3 deg above level (10.12 sweep, below)
+    sign: -1          # verified 10.04 (scripts/head_direction_check.py): encoder + looks down
+    # 10.12 user (option B): the camera pitch follows the operator's absolute head pitch.
+    # Measured 10.12 at tilt 71.87: the head depth camera's table plane gives the optical axis
+    # 72.8 deg below level (roll -6.9; the s2r "18.93" was not the camera pitch), so the camera is
+    # level near encoder -1. 10.12 tilt sweep (scripts/head_tilt_limit_probe.py, D435i accel,
+    # logs/head/tilt_probe_20261012_012926.csv on arm4090): no hard stop up to -4.4; camera pitch
+    # = -(encoder + 1.2) within 1 deg; a bolt rubs from 54 to 40 (at most -165 mA, lag 1.6 deg),
+    # which the user accepts.
+    home_pitch_deg: -72.8
+    down_gain: 2.0  # 10.12 user: below level the camera tilts 2x the HMD (36 deg down -> 72, the table)
+    # 11.02 user: then 30 deg further down. The 11.02 recording held the HMD ~19 deg down (camera ~39,
+    # table off the frame bottom); now 19 down -> ~68, level -> 30 down, 24 down -> ~78.
+    pitch_offset_deg: -30.0
+  motor:
+    model_number: 1240        # XC330-M288-T
+    operating_mode: 3         # position control
+    position_i_gain: 400      # written after the mode (mode write resets gains)
+    profile_acceleration: 20
+    profile_velocity: 50
+    start_tolerance_deg: 2.0  # refuse to start if the head sits outside the window
+    home_tolerance_deg: 2.0   # pan rests ~1.6 deg short of its goal (s2r head_home_rh56f1.yaml)
+  filter:
+    deadband_deg: 0.5
+    min_cutoff_hz: 1.0
+    beta: 0.05
+    d_cutoff_hz: 1.0
+  limits:
+    max_velocity_deg_s: 60.0
+    max_acceleration_deg_s2: 300.0
+
+# STEP 3 hands: the gloves (serial, BLE address) are the lab's shared Nova 2
+# pair in configs/hands/nova2_gloves.yaml; scripts/nova2.sh connects them.
+# RH56F1 driver = EtherCAT (default since 10.04, user), brought up from the s2r
+# console on the s2r real ROS domain. motion_acq never starts it: the hand
+# nodes, the glove driver and the calibration join that domain.
+hands:
+  ros_domain_id: 126
+  # The RH56F1 EtherCAT driver the s2r console runs (one per hand, config/rh56f1_ports.yaml
+  # of sim2real); macq console starts it the same way unless s2r already runs it.
+  driver: ~/drl_s2r/deploy/policy_control/tools/rh56f1_driver.py
